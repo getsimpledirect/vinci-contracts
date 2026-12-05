@@ -133,6 +133,43 @@ describe("native control assessment", () => {
       missingEvidence: ["scope"], applicability: { kind: "unknown" } });
   });
 
+  it("preserves uncertainty when scope evidence contradicts the claimed scope", () => {
+    const s = fixture();
+    expect(evaluateControls(s.input).results[0]?.disposition).toBe("met");
+    s.observation("met-scope").outcome = "contradicts";
+    expect(evaluateControls(s.input).results[0]).toMatchObject({ disposition: "unable_to_determine", measure: null,
+      missingEvidence: ["scope"], applicability: { kind: "unknown" } });
+  });
+
+  it("preserves uncertainty when scope evidence is for another workflow", () => {
+    const s = fixture();
+    expect(evaluateControls(s.input).results[0]?.disposition).toBe("met");
+    const { systemId, snapshotDigest } = s.controls.met.scope;
+    s.observation("met-scope").observation.details = { systemId, snapshotDigest, workflowKind: "adjacent-workflow" };
+    expect(evaluateControls(s.input).results[0]).toMatchObject({ disposition: "unable_to_determine", measure: null,
+      missingEvidence: ["scope"], applicability: { kind: "unknown" } });
+  });
+
+  it("refuses check evidence for another ruleset digest", () => {
+    const s = fixture();
+    expect(evaluateControls(s.input).results[0]?.disposition).toBe("met");
+    const { systemId, snapshotDigest } = s.controls.met.scope;
+    s.observation("met-primary").observation.details = {
+      controlCheckId: "primary", systemId, snapshotDigest, rulesetDigest: "b".repeat(64),
+    };
+    expectRefusal(() => evaluateControls(s.input), "CONTROL_CHECK_BINDING");
+  });
+
+  it("keeps weak check evidence unknown even when it supports the control", () => {
+    const s = fixture();
+    expect(evaluateControls(s.input).results[0]?.disposition).toBe("met");
+    s.observation("met-primary").reliability = "weak";
+    const result = evaluateControls(s.input).results[0];
+    expect(result).toMatchObject({ disposition: "unable_to_determine", measure: null,
+      missingEvidence: ["primary"], applicability: { kind: "applicable" } });
+    expect(result?.checks[0]).toMatchObject({ checkId: "primary", evidenceId: "met-primary", outcome: "unknown" });
+  });
+
   it("accepts an equivalent scoped expiry with an offset or without milliseconds", () => {
     for (const expiry of ["2026-12-03T13:30:00+01:00", "2026-12-03T12:30:00Z", expiresAt]) {
       const s = fixture();
