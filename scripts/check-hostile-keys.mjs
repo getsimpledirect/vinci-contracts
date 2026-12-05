@@ -1623,6 +1623,174 @@ const AUTHORITY_GUARDS = [
       return lying.outcome === "RESOLVED" && !lying.claims.some((c) => c.state === "BOUND");
     },
   },
+  ...(() => {
+    const nowIso = "2026-12-05T12:00:00.000Z";
+    const syntheticPolicy = {
+      schemaVersion: 1,
+      policyId: "synthetic-baseline-policy-v1",
+      policyVersion: 1,
+      issuedAt: "2026-01-01T00:00:00.000Z",
+      expiresAt: "2027-01-01T00:00:00.000Z",
+      minimumSecurityTier: "classical",
+      purposeMinimumTiers: { kem: "hybrid_pq", signature: "pq" },
+      allowLegacyReads: true,
+      requireDomainSeparation: true,
+      writeEnabledPurposes: ["kem", "signature"],
+      preferredWriteAlgorithmIds: { kem: "X25519-ML-KEM-768", signature: "ML-DSA-65" },
+      issuerKeyId: "synthetic-issuer-key-1",
+      algorithms: [
+        {
+          id: "X25519-ML-KEM-768",
+          purpose: "kem",
+          securityTier: "hybrid_pq",
+          status: "active",
+          standardsRef: "NIST FIPS 203 + RFC 7748",
+          domainSeparationTag: "vinci:kem:x25519-mlkem768:v1",
+          keyBits: 256,
+          maxCiphertextBytes: 1120,
+          retentionDays: 365,
+          introducedAt: "2026-01-01T00:00:00.000Z",
+        },
+        {
+          id: "X25519",
+          purpose: "kem",
+          securityTier: "classical",
+          status: "legacy_read_only",
+          standardsRef: "RFC 7748",
+          domainSeparationTag: "vinci:kem:x25519:v1",
+          keyBits: 256,
+          maxCiphertextBytes: 32,
+          retentionDays: 730,
+          introducedAt: "2025-01-01T00:00:00.000Z",
+        },
+        {
+          id: "ML-DSA-65",
+          purpose: "signature",
+          securityTier: "pq",
+          status: "active",
+          standardsRef: "NIST FIPS 204",
+          domainSeparationTag: "vinci:sig:mldsa65:v1",
+          keyBits: 192,
+          maxSignatureOrTagBytes: 3309,
+          retentionDays: 730,
+          introducedAt: "2026-01-01T00:00:00.000Z",
+        },
+      ],
+    };
+    const validEnvelope = {
+      schemaVersion: 1,
+      envelopeId: "env-1",
+      purpose: "kem",
+      algorithmId: "X25519-ML-KEM-768",
+      keyId: "key-1",
+      policyId: "synthetic-baseline-policy-v1",
+      policyVersion: 1,
+      domainSeparation: "vinci:kem:x25519-mlkem768:v1",
+      createdAt: "2026-12-05T11:00:00.000Z",
+      encodingFormat: "synthetic-v1",
+      payloadBytesLength: 1088,
+    };
+    const legacyEnvelope = {
+      ...validEnvelope,
+      envelopeId: "env-legacy-1",
+      algorithmId: "X25519",
+      domainSeparation: "vinci:kem:x25519:v1",
+      payloadBytesLength: 32,
+    };
+    return [
+      {
+        pkg: "@getsimpledirect/vinci-contracts",
+        export: "canReadEnvelope",
+        label: "canReadEnvelope(hostile envelope, policy, nowIso)",
+        call: (fn, hostile) => fn(hostile, syntheticPolicy, nowIso),
+        control: (fn) =>
+          fn(validEnvelope, syntheticPolicy, nowIso) === true
+          && fn(legacyEnvelope, syntheticPolicy, nowIso) === true
+          && fn(validEnvelope, { ...syntheticPolicy, expiresAt: "2026-12-05T12:00:00.000Z" }, nowIso) === false,
+      },
+      {
+        pkg: "@getsimpledirect/vinci-contracts",
+        export: "canReadEnvelope",
+        label: "canReadEnvelope(envelope, hostile policy, nowIso)",
+        call: (fn, hostile) => fn(validEnvelope, hostile, nowIso),
+        control: (fn) =>
+          fn(validEnvelope, syntheticPolicy, nowIso) === true
+          && fn(legacyEnvelope, { ...syntheticPolicy, allowLegacyReads: false }, nowIso) === false,
+      },
+      {
+        pkg: "@getsimpledirect/vinci-contracts",
+        export: "canReadEnvelope",
+        label: "canReadEnvelope(envelope, policy, hostile nowIso)",
+        call: (fn, hostile) => fn(validEnvelope, syntheticPolicy, hostile),
+        control: (fn) =>
+          fn(validEnvelope, syntheticPolicy, nowIso) === true
+          && fn(validEnvelope, syntheticPolicy, "2027-01-01T00:00:00.000Z") === false,
+      },
+      {
+        pkg: "@getsimpledirect/vinci-contracts",
+        export: "selectWriteAlgorithm",
+        label: "selectWriteAlgorithm(hostile policy, 'kem', nowIso).ok",
+        call: (fn, hostile) => fn(hostile, "kem", nowIso).ok,
+        control: (fn) =>
+          fn(syntheticPolicy, "kem", nowIso).ok === true
+          && fn({ ...syntheticPolicy, writeEnabledPurposes: [] }, "kem", nowIso).ok === false,
+      },
+      {
+        pkg: "@getsimpledirect/vinci-contracts",
+        export: "selectWriteAlgorithm",
+        label: "selectWriteAlgorithm(policy, hostile purpose, nowIso).ok",
+        call: (fn, hostile) => fn(syntheticPolicy, hostile, nowIso).ok,
+        control: (fn) =>
+          fn(syntheticPolicy, "kem", nowIso).ok === true
+          && fn(syntheticPolicy, "aead", nowIso).ok === false,
+      },
+      {
+        pkg: "@getsimpledirect/vinci-contracts",
+        export: "selectWriteAlgorithm",
+        label: "selectWriteAlgorithm(policy, 'kem', hostile nowIso).ok",
+        call: (fn, hostile) => fn(syntheticPolicy, "kem", hostile).ok,
+        control: (fn) =>
+          fn(syntheticPolicy, "kem", nowIso).ok === true
+          && fn(syntheticPolicy, "kem", "2027-01-01T00:00:00.000Z").ok === false,
+      },
+      {
+        pkg: "@getsimpledirect/vinci-contracts",
+        export: "negotiateAlgorithm",
+        label: "negotiateAlgorithm(hostile offeredIds, policy, 'kem', nowIso).ok",
+        call: (fn, hostile) => fn(hostile, syntheticPolicy, "kem", nowIso).ok,
+        control: (fn) =>
+          fn(["X25519-ML-KEM-768", "X25519"], syntheticPolicy, "kem", nowIso).ok === true
+          && fn(["X25519"], syntheticPolicy, "kem", nowIso).ok === false,
+      },
+      {
+        pkg: "@getsimpledirect/vinci-contracts",
+        export: "negotiateAlgorithm",
+        label: "negotiateAlgorithm(offeredIds, hostile policy, 'kem', nowIso).ok",
+        call: (fn, hostile) => fn(["X25519-ML-KEM-768"], hostile, "kem", nowIso).ok,
+        control: (fn) =>
+          fn(["X25519-ML-KEM-768"], syntheticPolicy, "kem", nowIso).ok === true
+          && fn(["X25519-ML-KEM-768"], { ...syntheticPolicy, minimumSecurityTier: "pq" }, "kem", nowIso).ok === false,
+      },
+      {
+        pkg: "@getsimpledirect/vinci-contracts",
+        export: "negotiateAlgorithm",
+        label: "negotiateAlgorithm(offeredIds, policy, hostile purpose, nowIso).ok",
+        call: (fn, hostile) => fn(["X25519-ML-KEM-768"], syntheticPolicy, hostile, nowIso).ok,
+        control: (fn) =>
+          fn(["X25519-ML-KEM-768"], syntheticPolicy, "kem", nowIso).ok === true
+          && fn(["X25519-ML-KEM-768"], syntheticPolicy, "signature", nowIso).ok === false,
+      },
+      {
+        pkg: "@getsimpledirect/vinci-contracts",
+        export: "negotiateAlgorithm",
+        label: "negotiateAlgorithm(offeredIds, policy, 'kem', hostile nowIso).ok",
+        call: (fn, hostile) => fn(["X25519-ML-KEM-768"], syntheticPolicy, "kem", hostile).ok,
+        control: (fn) =>
+          fn(["X25519-ML-KEM-768"], syntheticPolicy, "kem", nowIso).ok === true
+          && fn(["X25519-ML-KEM-768"], syntheticPolicy, "kem", "2027-01-01T00:00:00.000Z").ok === false,
+      },
+    ];
+  })(),
 ];
 
 /**
@@ -1733,6 +1901,16 @@ const REQUIRED_GUARDS = [
   "matchEndpointToRole(role, hostile endpoint, now)",
   "attestedHarnessCapabilities(hostile attestation, now)",
   "attestedHarnessCapabilities(attestation, hostile now)",
+  "canReadEnvelope(hostile envelope, policy, nowIso)",
+  "canReadEnvelope(envelope, hostile policy, nowIso)",
+  "canReadEnvelope(envelope, policy, hostile nowIso)",
+  "selectWriteAlgorithm(hostile policy, 'kem', nowIso).ok",
+  "selectWriteAlgorithm(policy, hostile purpose, nowIso).ok",
+  "selectWriteAlgorithm(policy, 'kem', hostile nowIso).ok",
+  "negotiateAlgorithm(hostile offeredIds, policy, 'kem', nowIso).ok",
+  "negotiateAlgorithm(offeredIds, hostile policy, 'kem', nowIso).ok",
+  "negotiateAlgorithm(offeredIds, policy, hostile purpose, nowIso).ok",
+  "negotiateAlgorithm(offeredIds, policy, 'kem', hostile nowIso).ok",
 ];
 
 
@@ -1757,6 +1935,10 @@ const NOT_AUTHORITY_GUARDS = {
   "@getsimpledirect/vinci-contracts.isIdentifier": "pure string/regex predicate",
   "@getsimpledirect/vinci-contracts.isNonBlankText": "pure string predicate",
   "@getsimpledirect/vinci-contracts.isSessionRole": "enum membership",
+  "@getsimpledirect/vinci-contracts.isCryptoPurpose": "enum membership",
+  "@getsimpledirect/vinci-contracts.isAlgorithmStatus": "enum membership",
+  "@getsimpledirect/vinci-contracts.isSecurityTier": "enum membership",
+  "@getsimpledirect/vinci-contracts.isEnvelopeEncodingFormat": "enum membership",
   // Total function: returns a string for every input and never throws.
   // Its own no-throw property is pinned by unit tests, including the
   // null-prototype case that made String() throw in the first place.
