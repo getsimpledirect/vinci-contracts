@@ -6,3 +6,6 @@ export * from "./evidence-record.ts";
 export * from "./schema-meta.ts";
 export * from "./schema.ts";
 export * from "./verdict-record.ts";
+
+export * from "./control-assessment.ts";
+export * from "./control-transition.ts";
