@@ -1,6 +1,7 @@
 import { isCanonicalTimestamp, isDigest, isNonBlankText } from "@getsimpledirect/vinci-contracts";
 import { controlDigest, ControlAssessmentError, type ControlActor } from "./control-assessment.ts";
 import { isPlainDataTree } from "./control-plain.ts";
+import { canonicalBudget } from "./control-canonical-size.ts";
 
 export interface ControlTransitionApplyRequest {
   proposalId: string;
@@ -108,8 +109,13 @@ export function assertControlReassessmentReceipt(record: ControlReassessmentRece
       || !isNonBlankText(approver.kind)
       || !isNonBlankText(approver.id)
       || !isCanonicalTimestamp(recordedAt)
-      || !isDigest(digest)
-      || controlDigest(body) !== digest) {
+      || !isDigest(digest)) {
+    throw new ControlAssessmentError("TRANSITION_RECEIPT_INTEGRITY", "Invalid native reassessment receipt");
+  }
+  // Measured before building or hashing the canonical text.
+  const refusal = canonicalBudget()(body);
+  if (refusal !== undefined) throw new ControlAssessmentError("CONTROL_INPUT_TOO_LARGE", refusal, 413);
+  if (controlDigest(body) !== digest) {
     throw new ControlAssessmentError("TRANSITION_RECEIPT_INTEGRITY", "Invalid native reassessment receipt");
   }
 }

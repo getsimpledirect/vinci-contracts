@@ -6,9 +6,12 @@ import {
   CONTROL_REASSESSMENT_RECEIPT_SCHEMA_META,
   CONTROL_TRANSITION_APPLY_REQUEST_SCHEMA_META,
   ControlAssessmentError,
+  controlCanonical,
   controlDigest,
   type ControlReassessmentReceipt,
 } from "./index.ts";
+import { Buffer } from "node:buffer";
+import { canonicalByteLength, MAX_CANONICAL_BYTES } from "./control-canonical-size.ts";
 
 function expectRefusal(run: () => unknown, code: string) {
   let failure: unknown;
@@ -190,5 +193,53 @@ describe("control transition guards walk shared data once", () => {
     expect(calls).toBeLessThan(1000);
     expect(failure).toBeInstanceOf(ControlAssessmentError);
     expect(failure instanceof ControlAssessmentError && failure.code).toBe("TRANSITION_INVALID_REQUEST");
+  });
+});
+
+describe("control reassessment receipt canonical size", () => {
+  // A sealed receipt whose body's canonical text is exactly `bytes` UTF-8 bytes,
+  // grown through one long caseId (ASCII, so one byte per character).
+  function receiptOfSize(bytes: number): ControlReassessmentReceipt {
+    const { digest: _digest, ...body } = receipt();
+    const base = Buffer.byteLength(controlCanonical({ ...body, caseId: "" }), "utf8");
+    const sized = { ...body, caseId: "c".repeat(bytes - base) };
+    expect(Buffer.byteLength(controlCanonical(sized), "utf8")).toBe(bytes);
+    expect(canonicalByteLength(sized)).toBe(bytes);
+    return reseal({ ...sized, digest: "0".repeat(64) });
+  }
+
+  it("accepts a receipt at the size limit and refuses one byte over it", () => {
+    expect(() => assertControlReassessmentReceipt(receiptOfSize(MAX_CANONICAL_BYTES - 1))).not.toThrow();
+    expect(() => assertControlReassessmentReceipt(receiptOfSize(MAX_CANONICAL_BYTES))).not.toThrow();
+    expectRefusal(() => assertControlReassessmentReceipt(receiptOfSize(MAX_CANONICAL_BYTES + 1)), "CONTROL_INPUT_TOO_LARGE");
+  });
+
+  it("still refuses a wrong digest on a receipt within the limit with the receipt code", () => {
+    const { digest: _digest, ...body } = receipt();
+    expectRefusal(() => assertControlReassessmentReceipt({ ...body, digest: "e".repeat(64) }), "TRANSITION_RECEIPT_INTEGRITY");
+  });
+
+  it("refuses when a shared prototype defines toJSON, since sizes could not be exact", () => {
+    for (const prototype of [Object.prototype, Array.prototype]) {
+      const valid = receipt();
+      let failure: unknown;
+      Object.defineProperty(prototype, "toJSON", { value: () => "spoof", configurable: true, writable: true });
+      try {
+        assertControlReassessmentReceipt(valid);
+      } catch (error) {
+        failure = error;
+      } finally {
+        Reflect.deleteProperty(prototype, "toJSON");
+      }
+      expect(failure).toBeInstanceOf(ControlAssessmentError);
+      expect(failure instanceof ControlAssessmentError && failure.code).toBe("CONTROL_INPUT_TOO_LARGE");
+    }
+  });
+
+  it("refuses shared data in a receipt by its closed key set before any digest", () => {
+    let root: Record<string, unknown> = {};
+    for (let i = 0; i < 60; i += 1) root = { a: root, b: root };
+    expectRefusal(() => assertControlReassessmentReceipt({ ...receipt(), extra: root } as unknown as ControlReassessmentReceipt),
+      "TRANSITION_RECEIPT_INTEGRITY");
   });
 });

@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import { isCanonicalTimestamp, isDigest, isNonBlankText, isStrictlyAfter } from "@getsimpledirect/vinci-contracts";
 import { isPlainDataTree } from "./control-plain.ts";
+import { canonicalBudget } from "./control-canonical-size.ts";
 
 // Additive native governance domain. Legacy evidence/verdict vocabularies are unchanged.
 export const CONTROL_DISPOSITIONS = ["met", "partially_met", "not_met", "not_applicable", "unable_to_determine"] as const;
@@ -57,8 +58,11 @@ export function controlCanonical(value: unknown): string {
 }
 export function controlDigest(value: unknown): string { return createHash("sha256").update(controlCanonical(value)).digest("hex"); }
 export function controlBindingDigest(control: ControlInput): string {
-  return controlDigest({criterionId: control.criterionId, ruleset: control.ruleset, scope: control.scope,
-    proposedDisposition: "not_applicable", reason: control.applicabilityReason});
+  return controlDigest(bindingBody(control));
+}
+function bindingBody(control: ControlInput): Record<string, unknown> {
+  return {criterionId: control.criterionId, ruleset: control.ruleset, scope: control.scope,
+    proposedDisposition: "not_applicable", reason: control.applicabilityReason};
 }
 const isPlainObject = (value: unknown): value is Record<string, unknown> =>
   value !== null && typeof value === "object" && !Array.isArray(value);
@@ -73,6 +77,30 @@ function fail(code: string, message: string, status = 400): never { throw new Co
 function ownDataOrFail(value: unknown, code: string, message: string, status = 400): Record<string, unknown> {
   if (!isPlainDataTree(value) || !isPlainObject(value)) fail(code, message, status);
   return value;
+}
+// A digest for one guard call: refuses before building or hashing any canonical text
+// once the call's total canonical size would pass the limit, so shared or repeated
+// data cannot make the hashing grow past it. Digests within the limit are unchanged.
+function boundedDigest(): (value: unknown) => string {
+  const budget = canonicalBudget();
+  return (value) => {
+    const refusal = budget(value);
+    if (refusal !== undefined) fail("CONTROL_INPUT_TOO_LARGE", refusal, 413);
+    return controlDigest(value);
+  };
+}
+// A deep, frozen copy of data the walk has proven inert, so a result never aliases
+// the caller's input. A child shared in the input stays shared in the copy, so
+// copying is linear in distinct objects and keys.
+function frozenCopy<T>(value: T, copies: Map<object, unknown>): T {
+  if (value === null || typeof value !== "object") return value;
+  const known = copies.get(value);
+  if (known !== undefined) return known as T;
+  const copy: unknown = Object.freeze(Array.isArray(value)
+    ? value.map((item: unknown) => frozenCopy(item, copies))
+    : Object.fromEntries(Object.keys(value).map(key => [key, frozenCopy((value as Record<string, unknown>)[key], copies)])));
+  copies.set(value, copy);
+  return copy as T;
 }
 function resolveExpiryMillis(value: unknown): number {
   if (typeof value !== "string") return NaN;
@@ -97,6 +125,8 @@ export function evaluateControls(input: {
   snapshotDigest: string; criterionIds: string[]; evidence: ControlEvidence[]; approvals: ControlApproval[]; asOf: string;
 }): { results: ControlResult[]; inputDigest: string } {
   const root = ownDataOrFail(input, "CONTROL_INVALID_INPUT", "Invalid control assessment input");
+  const hash = boundedDigest();
+  const copies = new Map<object, unknown>();
   const { organizationId, jobId, snapshotDigest, asOf } = root;
   if (!isPlainObject(root.policy) || !isNonBlankText(organizationId) || !isNonBlankText(jobId) || !isNonBlankText(snapshotDigest))
     fail("CONTROL_INVALID_INPUT", "Invalid control assessment input");
@@ -163,7 +193,7 @@ export function evaluateControls(input: {
     if (!criterionIds.includes(c.criterionId)) fail("CONTROL_CRITERION_MISMATCH", "Criterion is not in the native contract");
     if (c.scope.snapshotDigest !== snapshotDigest) fail("CONTROL_SNAPSHOT_MISMATCH", "Scope does not bind the native job snapshot");
     const rule = policy.rulesets.find(r => r.id === c.ruleset.id && r.version === c.ruleset.version);
-    if (!rule || controlDigest(rule) !== c.ruleset.digest) fail("CONTROL_RULESET_MISMATCH", "Ruleset version/digest is not trusted");
+    if (!rule || hash(rule) !== c.ruleset.digest) fail("CONTROL_RULESET_MISMATCH", "Ruleset version/digest is not trusted");
     if (!rule.requiredChecks.length || new Set(rule.requiredChecks).size !== rule.requiredChecks.length) fail("CONTROL_RULESET_INVALID", "Invalid required check configuration");
     if (Object.keys(c.checkEvidence).some(k => !rule.requiredChecks.includes(k))) fail("CONTROL_UNSUPPORTED_CHECK", "Unknown check in control input");
     const scopeEvidence = c.scope.evidenceIds.map(id => active(id, c.criterionId));
@@ -172,7 +202,7 @@ export function evaluateControls(input: {
       return e?.outcome === "supports" && ["strong", "authoritative"].includes(e.reliability)
         && d?.systemId === c.scope.systemId && d?.snapshotDigest === c.scope.snapshotDigest && d?.workflowKind === c.scope.workflowKind;
     });
-    const base = {criterionId: c.criterionId, ruleset: c.ruleset, scope: c.scope};
+    const base = {criterionId: c.criterionId, ruleset: frozenCopy(c.ruleset, copies), scope: frozenCopy(c.scope, copies)};
     if (!scopeKnown) {
       if (c.reviewerApprovalId || c.applicabilityReason) fail("CONTROL_SCOPE_EVIDENCE_MISSING", "An exemption cannot be established from missing scope evidence");
       return {...base, disposition: "unable_to_determine", reason: "Required scope evidence is absent or inconclusive", checks: [], measure: null,
@@ -190,7 +220,7 @@ export function evaluateControls(input: {
       const scope = isPlainObject(a.scope) ? a.scope : undefined;
       const resolution = isPlainObject(a.resolution) ? a.resolution : undefined;
       const resolutionScope = resolution && isPlainObject(resolution.scope) ? resolution.scope : undefined;
-      const bindingDigest = controlBindingDigest(c);
+      const bindingDigest = hash(bindingBody(c));
       if (!Number.isInteger(a.version) || a.version < 1
         || a.organizationId !== organizationId || a.jobId !== jobId
         || action?.action !== "control_not_applicable" || action.bindingDigest !== bindingDigest || scope?.bindingDigest !== bindingDigest
@@ -203,8 +233,8 @@ export function evaluateControls(input: {
       if (resolutionExpiry > Date.parse(a.expiresAt))
         fail("CONTROL_APPROVAL_BINDING_MISMATCH", "Reviewer decision scope exceeds the approval expiry", 403);
       usedApprovals.set(a.id, a);
-      const reviewerDecision = {approvalId: a.id, approvalVersion: a.version, decisionDigest: controlDigest(a), reviewer: a.approver,
-        authorityPolicy: {id: policy.id, version: policy.version, digest: controlDigest(policy)}, bindingDigest};
+      const reviewerDecision = {approvalId: a.id, approvalVersion: a.version, decisionDigest: hash(a), reviewer: frozenCopy(a.approver, copies),
+        authorityPolicy: {id: policy.id, version: policy.version, digest: hash(policy)}, bindingDigest};
       return {...base, disposition: "not_applicable", reason, checks: [], measure: null, missingEvidence: [],
         applicability: {kind: "outside_scope", reason, reviewerDecision}};
     }
@@ -230,7 +260,7 @@ export function evaluateControls(input: {
       measure: {met, known: checks.length, required: checks.length}, missingEvidence: [],
       applicability: {kind: "applicable", reason: "Rule applies to evaluated workflow"}};
   });
-  return {results, inputDigest: controlDigest({policy, request, evidence: [...usedEvidence.values()].sort((a,b)=>a.id.localeCompare(b.id)),
+  return {results, inputDigest: hash({policy, request, evidence: [...usedEvidence.values()].sort((a,b)=>a.id.localeCompare(b.id)),
     approvals: [...usedApprovals.values()].sort((a,b)=>a.id.localeCompare(b.id))})};
 }
 function isValidReviewerDecision(value: unknown): boolean {
@@ -248,6 +278,7 @@ function isValidReviewerDecision(value: unknown): boolean {
 export function assertControlAssessmentIntegrity(record: ControlAssessment): void {
   const plain = ownDataOrFail(record, "CONTROL_ASSESSMENT_INTEGRITY", "Invalid control assessment record");
   const {digest, ...body} = plain;
+  const hash = boundedDigest();
   if (plain.schemaVersion !== "1.0.0" || !isNonBlankText(plain.organizationId) || !isNonBlankText(plain.jobId)
     || !Number.isInteger(plain.version) || (plain.version as number) < 1
     || (plain.priorDigest !== null && !isDigest(plain.priorDigest))
@@ -256,7 +287,7 @@ export function assertControlAssessmentIntegrity(record: ControlAssessment): voi
     || !isPlainObject(plain.request) || !Array.isArray(plain.request.controls) || !plain.request.controls.length
     || !Array.isArray(plain.results))
     fail("CONTROL_ASSESSMENT_INTEGRITY", "Invalid control assessment record");
-  if (controlDigest(body) !== digest || controlDigest(plain.request) !== plain.requestDigest) fail("CONTROL_ASSESSMENT_INTEGRITY", "Assessment digest mismatch");
+  if (hash(body) !== digest || hash(plain.request) !== plain.requestDigest) fail("CONTROL_ASSESSMENT_INTEGRITY", "Assessment digest mismatch");
   const controls = plain.request.controls;
   if (plain.results.length !== controls.length || plain.results.some((r,i)=>{ const requested = controls[i]; return !isPlainObject(r) || !isPlainObject(requested) || r.criterionId !== requested.criterionId; }))
     fail("CONTROL_ASSESSMENT_INTEGRITY", "Assessment result/request binding mismatch");

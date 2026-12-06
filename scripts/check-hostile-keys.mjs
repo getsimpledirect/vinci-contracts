@@ -419,22 +419,26 @@ function sharedDag(levels) {
 }
 
 /**
- * Runs `run` while counting objects walked (Reflect.ownKeys calls), throwing past
- * `limit` so a walk that is not linear fails at once instead of hanging the check.
+ * Runs `run` while counting objects walked or serialized (Reflect.ownKeys and
+ * Object.keys calls; the canonical replacer calls Object.keys once per object it
+ * serializes), throwing past `limit` so work that is not linear fails at once
+ * instead of hanging the check.
  */
-function withinWalkBound(run, limit = 1000) {
-  const original = Reflect.ownKeys;
+function withinWalkBound(run, limit = 5000) {
+  const ownKeys = Reflect.ownKeys;
+  const keys = Object.keys;
   let calls = 0;
-  const counting = (target) => {
+  const count = () => {
     calls += 1;
-    if (calls > limit) throw new Error(`walked more than ${limit} objects`);
-    return original(target);
+    if (calls > limit) throw new Error(`visited more than ${limit} objects`);
   };
-  Object.defineProperty(Reflect, "ownKeys", { value: counting, configurable: true, writable: true });
+  Object.defineProperty(Reflect, "ownKeys", { value: (target) => { count(); return ownKeys(target); }, configurable: true, writable: true });
+  Object.defineProperty(Object, "keys", { value: (target) => { count(); return keys(target); }, configurable: true, writable: true });
   try {
     return run();
   } finally {
-    Object.defineProperty(Reflect, "ownKeys", { value: original, configurable: true, writable: true });
+    Object.defineProperty(Reflect, "ownKeys", { value: ownKeys, configurable: true, writable: true });
+    Object.defineProperty(Object, "keys", { value: keys, configurable: true, writable: true });
   }
 }
 
@@ -1092,6 +1096,11 @@ const AUTHORITY_GUARDS = [
             ["revoked proxy", refused(revokedProxy())],
             ["sparse scope evidenceIds", refused(sparseScope)],
             ["cycle in evidence details", refused(cyclic)],
+            // Valid, but its canonical text is about 2^61 bytes: refused by size before hashing.
+            ["shared data in the digested policy", () => withinWalkBound(() => controlRefusedWith("CONTROL_INPUT_TOO_LARGE",
+              () => fn({ ...f, policy: { ...f.policy, extra: sharedDag(60).root } })))],
+            ["shared data in digested evidence", () => withinWalkBound(() => controlRefusedWith("CONTROL_INPUT_TOO_LARGE",
+              () => fn({ ...f, evidence: f.evidence.map((e, i) => (i === 0 ? { ...e, extra: sharedDag(60).root } : e)) })))],
           ];
         },
         call: (fn, hostile) => evaluateControlsGrants(fn, hostile, "met"),
@@ -1195,6 +1204,8 @@ const AUTHORITY_GUARDS = [
             ["getter presenting the sealed evaluatedAt", refused(withGetter(sealed, "evaluatedAt"))],
             ["revoked proxy", refused(revokedProxy())],
             ["re-sealed sparse evidenceIds", refused({ ...sparseBody, digest: controlSha256(sparseBody) })],
+            ["shared data in the digested request", () => withinWalkBound(() => controlRefusedWith("CONTROL_INPUT_TOO_LARGE",
+              () => fn({ ...sealed, request: { ...sealed.request, extra: sharedDag(60).root } })))],
           ];
         },
         call: (fn, hostile) => controlGuardAccepts(fn, hostile),
@@ -2208,6 +2219,22 @@ let checked = 0;
 let validators = 0;
 let guardProbes = 0;
 let failed = false;
+
+// Every governance guard must carry guard-specific spoofs; a missing list fails here
+// and an empty one fails in the loop below.
+const GOVERNANCE_EXPORTS = [
+  "assertControlWriter",
+  "evaluateControls",
+  "assertControlAssessmentIntegrity",
+  "assertControlTransitionApplyRequest",
+  "assertControlReassessmentReceipt",
+];
+for (const name of GOVERNANCE_EXPORTS) {
+  if (!AUTHORITY_GUARDS.some((guard) => guard.export === name && typeof guard.spoofs === "function")) {
+    console.error(`  ${name}: no spoofs list — every governance guard must carry guard-specific spoofs`);
+    failed = true;
+  }
+}
 const skipped = [];
 
 for (const { dir, name: pkg } of packages) {
@@ -2278,6 +2305,10 @@ for (const guard of AUTHORITY_GUARDS) {
     spoofs = guard.spoofs ? guard.spoofs(fn) : [];
   } catch (error) {
     console.error(`  ${guard.label}: spoof fixtures THREW: ${error?.message ?? error}`);
+    failed = true;
+  }
+  if (guard.spoofs && spoofs.length === 0) {
+    console.error(`  ${guard.label}: empty spoofs list — every governance guard must carry guard-specific spoofs`);
     failed = true;
   }
   for (const [name, refused] of spoofs) {

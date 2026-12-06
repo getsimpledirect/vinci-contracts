@@ -7,6 +7,7 @@ import {
   CONTROL_ASSESSMENT_SCHEMA_META,
   ControlAssessmentError,
   controlBindingDigest,
+  controlCanonical,
   controlDigest,
   evaluateControls,
   type ControlActor,
@@ -17,6 +18,8 @@ import {
   type ControlRuleset,
 } from "./index.ts";
 import { MAX_DEPTH } from "./control-plain.ts";
+import { Buffer } from "node:buffer";
+import { canonicalByteLength, MAX_CANONICAL_BYTES } from "./control-canonical-size.ts";
 
 const asOf = "2026-12-03T12:00:00.000Z";
 const resolvedAt = "2026-12-03T11:00:00.000Z";
@@ -644,5 +647,218 @@ describe("control guards walk shared data once", () => {
     // Proven first at depth 1 through `a`, then reached at depth 2 through `b.x`, one level too deep.
     const twice = { ...granted, a: shared, b: { x: shared } } as ControlActor;
     expectRefusal(() => assertControlWriter(input.policy, input.organizationId, twice), "CONTROL_REVIEWER_UNAUTHORIZED");
+  });
+});
+
+// Counts objects walked or serialized (Reflect.ownKeys and Object.keys calls) and throws
+// past `limit`. The canonical replacer calls Object.keys once per object it serializes,
+// so serializing shared data path by path fails this bound quickly instead of hanging.
+function boundedWork(run: () => unknown, limit = 5000): { calls: number; error: unknown } {
+  const ownKeys = Reflect.ownKeys;
+  const keys = Object.keys;
+  let calls = 0;
+  let error: unknown;
+  const count = () => {
+    calls += 1;
+    if (calls > limit) throw new Error(`visited more than ${limit} objects`);
+  };
+  Object.defineProperty(Reflect, "ownKeys", { value: (target: object) => { count(); return ownKeys(target); }, configurable: true, writable: true });
+  Object.defineProperty(Object, "keys", { value: (target: object) => { count(); return keys(target); }, configurable: true, writable: true });
+  try {
+    run();
+  } catch (caught) {
+    error = caught;
+  } finally {
+    Object.defineProperty(Reflect, "ownKeys", { value: ownKeys, configurable: true, writable: true });
+    Object.defineProperty(Object, "keys", { value: keys, configurable: true, writable: true });
+  }
+  return { calls, error };
+}
+
+const canonicalBytes = (value: unknown): number | undefined => {
+  const text = controlCanonical(value) as string | undefined;
+  return text === undefined ? undefined : Buffer.byteLength(text, "utf8");
+};
+
+// `count` extra out-of-scope controls, each with its own scope evidence and approval;
+// each one digests the policy once more.
+function exemptFixture(count: number, policyNoteBytes: number) {
+  const s = fixture();
+  Object.assign(s.input.policy, { notes: "p".repeat(policyNoteBytes) });
+  const outsideScope = s.observation("outside-scope");
+  for (let i = 0; i < count; i += 1) {
+    const criterionId = `outside-${i}`;
+    const scopeId = `${criterionId}-scope`;
+    s.input.evidence.push({ ...outsideScope, id: scopeId, criterionIds: [criterionId] });
+    const control: ControlInput = { ...s.controls.outside, criterionId, reviewerApprovalId: `approval-${i}`,
+      scope: { ...s.controls.outside.scope, evidenceIds: [scopeId] } };
+    const bindingDigest = controlBindingDigest(control);
+    s.input.approvals.push({ ...s.approval, id: `approval-${i}`, requestedAction: { ...s.requestedAction, bindingDigest },
+      scope: { ...s.requestedScope, bindingDigest } });
+    s.input.request.controls.push(control);
+    s.input.criterionIds.push(criterionId);
+  }
+  return s;
+}
+
+describe("control guards bound the canonical size of digested data", () => {
+  it("computes the exact canonical byte length on fixtures and edge-case data", () => {
+    const s = fixture();
+    const nullPrototype = Object.assign(Object.create(null) as Record<string, unknown>, { b: 1, a: [undefined, "x"] });
+    const corpus: unknown[] = [
+      s.input, s.input.policy, s.input.request, s.approval, ...s.input.evidence, assess(), evaluateControls(fixture().input),
+      { criterionId: "c", ruleset: s.controls.outside.ruleset, scope: s.controls.outside.scope, proposedDisposition: "not_applicable",
+        reason: s.controls.outside.applicabilityReason },
+      "plain", "", "é", "\u{1F600}", "\u2028\u2029", "\ud800", "x\udc00y", "\"\\\n\r\t\b\f\u0001\u001f\u007f",
+      0, -0, 1, -1.5, 0.1, 1e21, 1e-7, 5e-324, Number.MAX_VALUE, NaN, Infinity, -Infinity, true, false, null,
+      [], {}, [[[]], [1, [2, [3]]]], [undefined, null, undefined], { a: undefined, b: 1, c: undefined }, { a: undefined },
+      { "10": 1, "2": 2, "01": 3, "4294967295": 4, "4294967294": 5, b: 6, a: 7 },
+      JSON.parse('{"__proto__": {"x": 1}, "y": "\\u00e9"}') as unknown,
+      { "é": "ü", "\u{1F600}": ["\ud83d"], "\"quoted\"": "\\" }, nullPrototype, sharedDag(10).root,
+    ];
+    for (const value of corpus) expect(canonicalByteLength(value)).toBe(canonicalBytes(value));
+    expect(canonicalByteLength(undefined)).toBeUndefined();
+    expect(canonicalBytes(undefined)).toBeUndefined();
+  });
+
+  it("saturates the length of exponentially large data in linear work", () => {
+    const walk = boundedWork(() => expect(canonicalByteLength(sharedDag(60).root)).toBe(MAX_CANONICAL_BYTES + 1));
+    expect(walk.error).toBeUndefined();
+  });
+
+  it("refuses shared data whose canonical text is too large in each digested input, quickly", () => {
+    const evaluateWith = (place: (s: ReturnType<typeof fixture>, dag: Record<string, unknown>) => void) => {
+      const s = fixture();
+      place(s, sharedDag(60).root);
+      return () => evaluateControls(s.input);
+    };
+    const record = assess();
+    const runs: Array<() => unknown> = [
+      evaluateWith((s, dag) => Object.assign(s.input.policy, { extra: dag })),
+      evaluateWith((s, dag) => Object.assign(s.input.request, { extra: dag })),
+      evaluateWith((s, dag) => Object.assign(s.observation("met-scope").observation, { extra: dag })),
+      evaluateWith((s, dag) => Object.assign(s.approval, { extra: dag })),
+      // The record keeps a well-formed digest field: size is refused before any digest is compared.
+      () => assertControlAssessmentIntegrity({ ...record, request: { ...record.request, extra: sharedDag(60).root } } as unknown as ControlAssessment),
+      () => assertControlAssessmentIntegrity({ ...record, results: [...record.results, sharedDag(60).root] } as unknown as ControlAssessment),
+    ];
+    for (const run of runs) {
+      const walk = boundedWork(run);
+      expect(walk.calls).toBeLessThan(5000);
+      expectRefusedWith(walk.error, "CONTROL_INPUT_TOO_LARGE");
+    }
+  });
+
+  it("accepts small shared data and its JSON round trip alike, with the same digest", () => {
+    const withShared = fixture();
+    Object.assign(withShared.observation("met-scope").observation, { extra: sharedDag(10).root });
+    const withTree = fixture();
+    const tree = JSON.parse(JSON.stringify(sharedDag(10).root)) as Record<string, unknown>;
+    Object.assign(withTree.observation("met-scope").observation, { extra: tree });
+    let shared: ReturnType<typeof evaluateControls> | undefined;
+    const walk = boundedWork(() => { shared = evaluateControls(withShared.input); }, 100000);
+    expect(walk.error).toBeUndefined();
+    const fromTree = evaluateControls(withTree.input);
+    expect(shared?.inputDigest).toBe(fromTree.inputDigest);
+    expect(shared?.results).toEqual(fromTree.results);
+    expect(fromTree.inputDigest).not.toBe(evaluateControls(fixture().input).inputDigest);
+    // The sealed digests, computed without any size check, are accepted unchanged.
+    expect(() => assertControlAssessmentIntegrity(assess(withTree.input))).not.toThrow();
+    expect(() => assertControlAssessmentIntegrity(assess(withShared.input))).not.toThrow();
+  });
+
+  it("bounds the total hashed across one call, not only each digest", () => {
+    // About 1 MiB of policy, digested once per out-of-scope control: each digest is far
+    // under the limit, but ten of them together are over it.
+    const over = exemptFixture(8, 1024 * 1024);
+    expect(canonicalByteLength(over.input.policy)).toBeLessThan(MAX_CANONICAL_BYTES / 4);
+    expectRefusal(() => evaluateControls(over.input), "CONTROL_INPUT_TOO_LARGE");
+    const under = exemptFixture(8, 512 * 1024);
+    const results = evaluateControls(under.input).results;
+    expect(results.filter(r => r.disposition === "not_applicable")).toHaveLength(9);
+  });
+
+  it("refuses when a shared prototype defines toJSON, since sizes could not be exact", () => {
+    for (const prototype of [Object.prototype, Array.prototype]) {
+      const input = fixture().input;
+      const record = assess();
+      const runs: Array<() => unknown> = [() => evaluateControls(input), () => assertControlAssessmentIntegrity(record)];
+      for (const run of runs) {
+        let failure: unknown;
+        Object.defineProperty(prototype, "toJSON", { value: () => "spoof", configurable: true, writable: true });
+        try {
+          run();
+        } catch (error) {
+          failure = error;
+        } finally {
+          Reflect.deleteProperty(prototype, "toJSON");
+        }
+        expectRefusedWith(failure, "CONTROL_INPUT_TOO_LARGE");
+      }
+    }
+  });
+
+  it("accepts exactly the limit summed over every digest of an evaluation and refuses one byte more", () => {
+    // One applicable control: the rule is digested once, then the input digest once.
+    const sized = (noteBytes: number) => {
+      const s = fixture();
+      const evidence = s.input.evidence.filter(item => item.id.startsWith("met-"));
+      Object.assign(s.observation("met-scope").observation, { notes: "n".repeat(noteBytes) });
+      const input = { ...s.input, request: { ...s.input.request, controls: [s.controls.met] }, criterionIds: ["met"], evidence,
+        approvals: [] as ControlApproval[] };
+      const rule = defined(input.policy.rulesets[0], "policy rule");
+      const total = (canonicalBytes(rule) ?? 0) + (canonicalBytes({ policy: input.policy, request: input.request,
+        evidence: [...evidence].sort((a, b) => a.id.localeCompare(b.id)), approvals: [] }) ?? 0);
+      return { input, total };
+    };
+    const base = sized(0).total;
+    const atLimit = sized(MAX_CANONICAL_BYTES - base);
+    expect(atLimit.total).toBe(MAX_CANONICAL_BYTES);
+    expect(evaluateControls(atLimit.input).results[0]?.disposition).toBe("met");
+    const overLimit = sized(MAX_CANONICAL_BYTES - base + 1);
+    expect(overLimit.total).toBe(MAX_CANONICAL_BYTES + 1);
+    expectRefusal(() => evaluateControls(overLimit.input), "CONTROL_INPUT_TOO_LARGE");
+  });
+
+  it("accepts exactly the limit summed over both integrity digests and refuses one byte more", () => {
+    // The body is digested, then the request inside it again.
+    const sized = (total: number): ControlAssessment => {
+      const { digest: _digest, ...body } = assess();
+      const base = (canonicalBytes({ ...body, notes: "" }) ?? 0) + (canonicalBytes(body.request) ?? 0);
+      const grown = { ...body, notes: "n".repeat(total - base) };
+      expect((canonicalBytes(grown) ?? 0) + (canonicalBytes(grown.request) ?? 0)).toBe(total);
+      return { ...grown, digest: controlDigest(grown) };
+    };
+    expect(() => assertControlAssessmentIntegrity(sized(MAX_CANONICAL_BYTES))).not.toThrow();
+    expectRefusal(() => assertControlAssessmentIntegrity(sized(MAX_CANONICAL_BYTES + 1)), "CONTROL_INPUT_TOO_LARGE");
+  });
+
+  it("returns results that do not alias the caller's input", () => {
+    const s = fixture();
+    const { results } = evaluateControls(s.input);
+    const before = JSON.stringify(results);
+    s.controls.met.ruleset.id = "changed";
+    s.controls.met.scope.systemId = "changed";
+    s.controls.met.scope.evidenceIds.push("changed");
+    s.controls.outside.scope.workflowKind = "changed";
+    Object.assign(s.approval.approver as object, { id: "changed" });
+    expect(JSON.stringify(results)).toBe(before);
+    const met = defined(results.find(r => r.criterionId === "met"), "met result");
+    expect(Object.isFrozen(met.ruleset)).toBe(true);
+    expect(Object.isFrozen(met.scope)).toBe(true);
+    expect(Object.isFrozen(met.scope.evidenceIds)).toBe(true);
+    const outside = defined(results.find(r => r.criterionId === "outside"), "outside result");
+    const decision = (outside.applicability as { reviewerDecision?: { reviewer?: object } }).reviewerDecision;
+    expect(decision?.reviewer).toBeDefined();
+    expect(Object.isFrozen(decision?.reviewer)).toBe(true);
+  });
+
+  it("still accepts a 60-level shared DAG in the writer's data, which is never digested", () => {
+    const { input } = fixture();
+    const granted = defined(input.policy.reviewers[0], "policy reviewer");
+    const policy = { ...input.policy, extra: sharedDag(60).root };
+    const actor = { ...granted, extra: sharedDag(60).root } as ControlActor;
+    const walk = boundedWork(() => assertControlWriter(policy, input.organizationId, actor));
+    expect(walk.error).toBeUndefined();
   });
 });
