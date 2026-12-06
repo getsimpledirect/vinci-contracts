@@ -17,7 +17,7 @@ import {
   type ControlInput,
   type ControlRuleset,
 } from "./index.ts";
-import { MAX_DEPTH } from "./control-plain.ts";
+import { isPlainDataTree, MAX_DEPTH, MAX_ENTRIES, MAX_VALUES } from "./control-plain.ts";
 import { Buffer } from "node:buffer";
 import { canonicalByteLength, MAX_CANONICAL_BYTES } from "./control-canonical-size.ts";
 
@@ -860,5 +860,67 @@ describe("control guards bound the canonical size of digested data", () => {
     const actor = { ...granted, extra: sharedDag(60).root } as ControlActor;
     const walk = boundedWork(() => assertControlWriter(policy, input.organizationId, actor));
     expect(walk.error).toBeUndefined();
+  });
+});
+
+describe("control guards bound the walk and refuse values a digest cannot tell apart", () => {
+  const writerRefuses = (extra: unknown) => {
+    const { input } = fixture();
+    const granted = defined(input.policy.reviewers[0], "policy reviewer");
+    const actor = { ...granted, extra } as ControlActor;
+    return () => assertControlWriter(input.policy, input.organizationId, actor);
+  };
+  const entries = (count: number): Record<string, number> => {
+    const record: Record<string, number> = {};
+    for (let i = 0; i < count; i += 1) record[`k${i}`] = i;
+    return record;
+  };
+
+  it("refuses an array whose index-like key past the last index hides a hole", () => {
+    const holed: unknown[] = ["x"];
+    holed.length = 2;
+    Object.assign(holed, { "4294967295": "y" });
+    expect(isPlainDataTree(holed)).toBe(false);
+    expectRefusal(writerRefuses(holed), "CONTROL_REVIEWER_UNAUTHORIZED");
+    const atLength: unknown[] = [];
+    atLength.length = 4294967295;
+    Object.assign(atLength, { "4294967295": "y" });
+    expect(isPlainDataTree(atLength)).toBe(false);
+    expect(isPlainDataTree(["x", "y"])).toBe(true);
+  });
+
+  it("accepts an object or array at the entry limit and refuses one entry more", () => {
+    expect(isPlainDataTree(entries(MAX_ENTRIES))).toBe(true);
+    expect(isPlainDataTree(entries(MAX_ENTRIES + 1))).toBe(false);
+    expect(isPlainDataTree(new Array<number>(MAX_ENTRIES).fill(0))).toBe(true);
+    expect(isPlainDataTree(new Array<number>(MAX_ENTRIES + 1).fill(0))).toBe(false);
+    expect(writerRefuses(entries(MAX_ENTRIES))).not.toThrow();
+    expectRefusal(writerRefuses(entries(MAX_ENTRIES + 1)), "CONTROL_REVIEWER_UNAUTHORIZED");
+  });
+
+  it("accepts exactly the value budget and refuses one value more", () => {
+    // 1 root + 20 arrays + 20 * 9,998 elements + `extra` numbers at the root.
+    const wide = (extra: number): Record<string, unknown> => {
+      const root: Record<string, unknown> = {};
+      for (let i = 0; i < 20; i += 1) root[`a${i}`] = new Array<number>(9_998).fill(0);
+      for (let i = 0; i < extra; i += 1) root[`n${i}`] = i;
+      return root;
+    };
+    expect(1 + 20 + 20 * 9_998 + 19).toBe(MAX_VALUES);
+    expect(isPlainDataTree(wide(19))).toBe(true);
+    expect(isPlainDataTree(wide(20))).toBe(false);
+    expectRefusal(writerRefuses(wide(20)), "CONTROL_REVIEWER_UNAUTHORIZED");
+  });
+
+  it("refuses NaN and the infinities, which digest as null, and keeps explicit undefined", () => {
+    for (const number of [NaN, Infinity, -Infinity]) {
+      expect(isPlainDataTree({ value: number })).toBe(false);
+      expectRefusal(writerRefuses(number), "CONTROL_REVIEWER_UNAUTHORIZED");
+      const s = fixture();
+      Object.assign(s.observation("met-scope").observation, { score: number });
+      expectRefusal(() => evaluateControls(s.input), "CONTROL_INVALID_INPUT");
+    }
+    expect(isPlainDataTree({ value: undefined, list: [undefined] })).toBe(true);
+    expect(isPlainDataTree({ value: -0, small: 5e-324, large: Number.MAX_VALUE })).toBe(true);
   });
 });
