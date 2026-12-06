@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { isCanonicalTimestamp, isDigest, isNonBlankText, isStrictlyAfter } from "@getsimpledirect/vinci-contracts";
-import { isPlainDataTree } from "./control-plain.ts";
+import { isPlainDataTree, ownField as own } from "./control-plain.ts";
 import { canonicalBudget } from "./control-canonical-size.ts";
 
 // Additive native governance domain. Legacy evidence/verdict vocabularies are unchanged.
@@ -68,8 +68,10 @@ const isPlainObject = (value: unknown): value is Record<string, unknown> =>
   value !== null && typeof value === "object" && !Array.isArray(value);
 const isNonEmptyString = (value: unknown): value is string =>
   typeof value === "string" && value.length > 0;
+// Decision fields are read as own properties only (see ownField): a field the caller's
+// data does not carry is absent, whatever a shared prototype may define.
 const isActor = (value: unknown): value is ControlActor =>
-  isPlainObject(value) && isNonBlankText(value.kind) && isNonBlankText(value.id);
+  isPlainObject(value) && isNonBlankText(own(value, "kind")) && isNonBlankText(own(value, "id"));
 function fail(code: string, message: string, status = 400): never { throw new ControlAssessmentError(code, message, status); }
 // Proves the caller's own object is inert data and returns that same object, never a
 // serialized copy, so the guard decides on what the caller keeps and uses. The
@@ -90,15 +92,20 @@ function boundedDigest(): (value: unknown) => string {
   };
 }
 // A deep, frozen copy of data the walk has proven inert, so a result never aliases
-// the caller's input. A child shared in the input stays shared in the copy, so
+// the caller's input. A record is copied onto a null prototype, as the snapshot this
+// replaced returned it. A child shared in the input stays shared in the copy, so
 // copying is linear in distinct objects and keys.
 function frozenCopy<T>(value: T, copies: Map<object, unknown>): T {
   if (value === null || typeof value !== "object") return value;
   const known = copies.get(value);
   if (known !== undefined) return known as T;
-  const copy: unknown = Object.freeze(Array.isArray(value)
-    ? value.map((item: unknown) => frozenCopy(item, copies))
-    : Object.fromEntries(Object.keys(value).map(key => [key, frozenCopy((value as Record<string, unknown>)[key], copies)])));
+  let copy: unknown;
+  if (Array.isArray(value)) copy = Object.freeze(value.map((item: unknown) => frozenCopy(item, copies)));
+  else {
+    const record: Record<string, unknown> = Object.create(null) as Record<string, unknown>;
+    for (const key of Object.keys(value)) record[key] = frozenCopy((value as Record<string, unknown>)[key], copies);
+    copy = Object.freeze(record);
+  }
   copies.set(value, copy);
   return copy as T;
 }
@@ -122,9 +129,9 @@ export function assertControlWriter(policy: ControlAuthorityPolicy, organization
 function decideWriter(policy: unknown, organizationId: unknown, actor: unknown): void {
   if (!isPlainObject(policy) || !isActor(actor))
     fail("CONTROL_REVIEWER_UNAUTHORIZED", "No effective control reviewer grant for this principal", 403);
-  const { kind, id } = actor;
-  if (!isNonBlankText(organizationId) || policy.organizationId !== organizationId || !Array.isArray(policy.reviewers)
-    || !policy.reviewers.some((entry: unknown) => isActor(entry) && entry.kind === kind && entry.id === id))
+  const kind = own(actor, "kind"), id = own(actor, "id"), reviewers = own(policy, "reviewers");
+  if (!isNonBlankText(organizationId) || own(policy, "organizationId") !== organizationId || !Array.isArray(reviewers)
+    || !reviewers.some((entry: unknown) => isActor(entry) && own(entry, "kind") === kind && own(entry, "id") === id))
     fail("CONTROL_REVIEWER_UNAUTHORIZED", "No effective control reviewer grant for this principal", 403);
 }
 
@@ -136,52 +143,67 @@ export function evaluateControls(input: {
   const root = ownDataOrFail(input, "CONTROL_INVALID_INPUT", "Invalid control assessment input");
   const hash = boundedDigest();
   const copies = new Map<object, unknown>();
-  const { organizationId, jobId, snapshotDigest, asOf } = root;
-  if (!isPlainObject(root.policy) || !isNonBlankText(organizationId) || !isNonBlankText(jobId) || !isNonBlankText(snapshotDigest))
+  // Every field below is read as an own property. A field this validation proves
+  // present (a non-blank text, an integer, an array or a record) is then an own data
+  // property, so later plain reads of it cannot reach a prototype; an optional field
+  // is read with own() wherever it is used.
+  const organizationId = own(root, "organizationId"), jobId = own(root, "jobId");
+  const snapshotDigest = own(root, "snapshotDigest"), asOf = own(root, "asOf");
+  const rootPolicy = own(root, "policy"), rootRequest = own(root, "request");
+  if (!isPlainObject(rootPolicy) || !isNonBlankText(organizationId) || !isNonBlankText(jobId) || !isNonBlankText(snapshotDigest))
     fail("CONTROL_INVALID_INPUT", "Invalid control assessment input");
-  const policy = root.policy as unknown as ControlAuthorityPolicy;
-  if (policy.organizationId !== organizationId) fail("CONTROL_POLICY_ORG_MISMATCH", "Policy belongs to another organization", 403);
+  if (own(rootPolicy, "organizationId") !== organizationId) fail("CONTROL_POLICY_ORG_MISMATCH", "Policy belongs to another organization", 403);
   if (!isCanonicalTimestamp(asOf)) fail("CONTROL_APPROVAL_NOT_EFFECTIVE", "Expected a canonical assessment timestamp", 403);
-  if (!isNonBlankText(policy.id) || !Number.isInteger(policy.version) || policy.version < 1
-    || !isPlainObject(root.request) || !Array.isArray(root.request.controls) || !root.request.controls.length
-    || !Array.isArray(policy.rulesets) || !Array.isArray(policy.reviewers)
-    || !Array.isArray(root.criterionIds) || !root.criterionIds.every(isNonBlankText)
-    || !Array.isArray(root.evidence) || !Array.isArray(root.approvals))
+  const policyVersion = own(rootPolicy, "version"), rootCriterionIds = own(root, "criterionIds");
+  const rootEvidence = own(root, "evidence"), rootApprovals = own(root, "approvals");
+  const rootControls = isPlainObject(rootRequest) ? own(rootRequest, "controls") : undefined;
+  const rootRulesets = own(rootPolicy, "rulesets"), rootReviewers = own(rootPolicy, "reviewers");
+  if (!isNonBlankText(own(rootPolicy, "id")) || !Number.isInteger(policyVersion) || (policyVersion as number) < 1
+    || !isPlainObject(rootRequest) || !Array.isArray(rootControls) || !rootControls.length
+    || !Array.isArray(rootRulesets) || !Array.isArray(rootReviewers)
+    || !Array.isArray(rootCriterionIds) || !rootCriterionIds.every(isNonBlankText)
+    || !Array.isArray(rootEvidence) || !Array.isArray(rootApprovals))
     fail("CONTROL_INVALID_INPUT", "Invalid control assessment input");
-  const request = root.request as unknown as ControlAssessmentRequest;
-  const criterionIds = root.criterionIds as string[];
-  const evidence = root.evidence as unknown as ControlEvidence[];
-  const approvals = root.approvals as unknown as ControlApproval[];
-  for (const r of policy.rulesets as unknown[]) {
-    if (!isPlainObject(r) || !isNonBlankText(r.id) || !Number.isInteger(r.version) || (r.version as number) < 1
-      || !Array.isArray(r.appliesTo) || !r.appliesTo.every(isNonBlankText)
-      || !Array.isArray(r.requiredChecks) || !r.requiredChecks.every(isNonBlankText))
+  const policy = rootPolicy as unknown as ControlAuthorityPolicy;
+  const request = rootRequest as unknown as ControlAssessmentRequest;
+  const criterionIds = rootCriterionIds as string[];
+  const evidence = rootEvidence as unknown as ControlEvidence[];
+  const approvals = rootApprovals as unknown as ControlApproval[];
+  for (const r of rootRulesets as unknown[]) {
+    const version = own(r, "version"), appliesTo = own(r, "appliesTo"), requiredChecks = own(r, "requiredChecks");
+    if (!isPlainObject(r) || !isNonBlankText(own(r, "id")) || !Number.isInteger(version) || (version as number) < 1
+      || !Array.isArray(appliesTo) || !appliesTo.every(isNonBlankText)
+      || !Array.isArray(requiredChecks) || !requiredChecks.every(isNonBlankText))
       fail("CONTROL_INVALID_INPUT", "Invalid control ruleset entry");
   }
-  for (const c of request.controls as unknown[]) {
-    if (!isPlainObject(c) || !isNonBlankText(c.criterionId)
-      || !isPlainObject(c.ruleset) || !isNonBlankText(c.ruleset.id)
-      || !Number.isInteger(c.ruleset.version) || (c.ruleset.version as number) < 1 || !isNonBlankText(c.ruleset.digest)
-      || !isPlainObject(c.scope) || !isNonBlankText(c.scope.systemId)
-      || !isNonBlankText(c.scope.snapshotDigest) || !isNonBlankText(c.scope.workflowKind)
-      || !Array.isArray(c.scope.evidenceIds) || !c.scope.evidenceIds.every(isNonBlankText)
-      || new Set(c.scope.evidenceIds).size !== c.scope.evidenceIds.length
-      || !isPlainObject(c.checkEvidence)
-      || !Object.values(c.checkEvidence).every(v => v === null || isNonBlankText(v))
-      || (c.applicabilityReason !== undefined && !isNonEmptyString(c.applicabilityReason))
-      || (c.reviewerApprovalId !== undefined && !isNonBlankText(c.reviewerApprovalId)))
+  for (const c of rootControls as unknown[]) {
+    const ruleset = own(c, "ruleset"), scope = own(c, "scope"), checkEvidence = own(c, "checkEvidence");
+    const rulesetVersion = own(ruleset, "version"), evidenceIds = own(scope, "evidenceIds");
+    const applicabilityReason = own(c, "applicabilityReason"), reviewerApprovalId = own(c, "reviewerApprovalId");
+    if (!isPlainObject(c) || !isNonBlankText(own(c, "criterionId"))
+      || !isPlainObject(ruleset) || !isNonBlankText(own(ruleset, "id"))
+      || !Number.isInteger(rulesetVersion) || (rulesetVersion as number) < 1 || !isNonBlankText(own(ruleset, "digest"))
+      || !isPlainObject(scope) || !isNonBlankText(own(scope, "systemId"))
+      || !isNonBlankText(own(scope, "snapshotDigest")) || !isNonBlankText(own(scope, "workflowKind"))
+      || !Array.isArray(evidenceIds) || !evidenceIds.every(isNonBlankText)
+      || new Set(evidenceIds).size !== evidenceIds.length
+      || !isPlainObject(checkEvidence)
+      || !Object.values(checkEvidence).every(v => v === null || isNonBlankText(v))
+      || (applicabilityReason !== undefined && !isNonEmptyString(applicabilityReason))
+      || (reviewerApprovalId !== undefined && !isNonBlankText(reviewerApprovalId)))
       fail("CONTROL_INVALID_INPUT", "Invalid control input entry");
   }
-  for (const item of evidence as unknown[]) {
-    if (!isPlainObject(item) || !isNonBlankText(item.id)
-      || !Array.isArray(item.criterionIds) || !item.criterionIds.every(isNonBlankText)
-      || typeof item.outcome !== "string" || typeof item.reliability !== "string"
-      || !isPlainObject(item.observation)
-      || (item.supersedesEvidenceId !== undefined && !isNonBlankText(item.supersedesEvidenceId)))
+  for (const item of rootEvidence as unknown[]) {
+    const criterionIdsOfItem = own(item, "criterionIds"), supersedes = own(item, "supersedesEvidenceId");
+    if (!isPlainObject(item) || !isNonBlankText(own(item, "id"))
+      || !Array.isArray(criterionIdsOfItem) || !criterionIdsOfItem.every(isNonBlankText)
+      || typeof own(item, "outcome") !== "string" || typeof own(item, "reliability") !== "string"
+      || !isPlainObject(own(item, "observation"))
+      || (supersedes !== undefined && !isNonBlankText(supersedes)))
       fail("CONTROL_INVALID_INPUT", "Invalid control evidence entry");
   }
-  for (const approval of approvals as unknown[]) {
-    if (!isPlainObject(approval) || !isNonBlankText(approval.id))
+  for (const approval of rootApprovals as unknown[]) {
+    if (!isPlainObject(approval) || !isNonBlankText(own(approval, "id")))
       fail("CONTROL_INVALID_INPUT", "Invalid control approval entry");
   }
   const ids = request.controls.map(c => c.criterionId);
@@ -195,7 +217,7 @@ export function evaluateControls(input: {
     const e = evidenceById.get(id);
     if (!e) return undefined;
     if (!e.criterionIds.includes(criterionId)) fail("CONTROL_EVIDENCE_BINDING", "Evidence criterion mismatch");
-    if (evidence.some(candidate => candidate.supersedesEvidenceId === id)) fail("CONTROL_EVIDENCE_SUPERSEDED", "Evidence is superseded");
+    if (evidence.some(candidate => own(candidate, "supersedesEvidenceId") === id)) fail("CONTROL_EVIDENCE_SUPERSEDED", "Evidence is superseded");
     usedEvidence.set(id, e); return e;
   };
   const results = request.controls.map<ControlResult>(c => {
@@ -207,55 +229,68 @@ export function evaluateControls(input: {
     if (Object.keys(c.checkEvidence).some(k => !rule.requiredChecks.includes(k))) fail("CONTROL_UNSUPPORTED_CHECK", "Unknown check in control input");
     const scopeEvidence = c.scope.evidenceIds.map(id => active(id, c.criterionId));
     const scopeKnown = scopeEvidence.length > 0 && scopeEvidence.every(e => {
-      const d = e && isPlainObject(e.observation.details) ? e.observation.details : undefined;
+      const details = e ? own(e.observation, "details") : undefined;
+      const d = isPlainObject(details) ? details : undefined;
       return e?.outcome === "supports" && ["strong", "authoritative"].includes(e.reliability)
-        && d?.systemId === c.scope.systemId && d?.snapshotDigest === c.scope.snapshotDigest && d?.workflowKind === c.scope.workflowKind;
+        && d !== undefined && own(d, "systemId") === c.scope.systemId && own(d, "snapshotDigest") === c.scope.snapshotDigest
+        && own(d, "workflowKind") === c.scope.workflowKind;
     });
+    const applicabilityReason = own(c, "applicabilityReason") as string | undefined;
+    const reviewerApprovalId = own(c, "reviewerApprovalId") as string | undefined;
     const base = {criterionId: c.criterionId, ruleset: frozenCopy(c.ruleset, copies), scope: frozenCopy(c.scope, copies)};
     if (!scopeKnown) {
-      if (c.reviewerApprovalId || c.applicabilityReason) fail("CONTROL_SCOPE_EVIDENCE_MISSING", "An exemption cannot be established from missing scope evidence");
+      if (reviewerApprovalId || applicabilityReason) fail("CONTROL_SCOPE_EVIDENCE_MISSING", "An exemption cannot be established from missing scope evidence");
       return {...base, disposition: "unable_to_determine", reason: "Required scope evidence is absent or inconclusive", checks: [], measure: null,
         missingEvidence: ["scope"], applicability: {kind: "unknown", reason: "Applicability cannot be determined"}};
     }
     if (!rule.appliesTo.includes(c.scope.workflowKind)) {
-      const reason = c.applicabilityReason?.trim();
-      if (!reason || !c.reviewerApprovalId) fail("CONTROL_REVIEW_REQUIRED", "Out-of-scope disposition requires a reason and native reviewer approval");
-      const a = approvalsById.get(c.reviewerApprovalId);
-      if (!a || a.status !== "GRANTED" || !a.approver || !isCanonicalTimestamp(a.resolvedAt)
-        || isStrictlyAfter(a.resolvedAt, asOf) || !isStrictlyAfter(a.expiresAt, asOf))
+      const reason = applicabilityReason?.trim();
+      if (!reason || !reviewerApprovalId) fail("CONTROL_REVIEW_REQUIRED", "Out-of-scope disposition requires a reason and native reviewer approval");
+      const a = approvalsById.get(reviewerApprovalId);
+      // An approval is validated only for its id, so each of its fields is read as an own property.
+      const approver = own(a, "approver"), resolvedAt = own(a, "resolvedAt"), expiresAt = own(a, "expiresAt");
+      if (!a || own(a, "status") !== "GRANTED" || !approver || !isCanonicalTimestamp(resolvedAt)
+        || isStrictlyAfter(resolvedAt, asOf) || !isStrictlyAfter(expiresAt, asOf))
         fail("CONTROL_APPROVAL_NOT_EFFECTIVE", "Reviewer approval is missing, pending, denied or expired", 403);
       // The policy and the approval are both inside the input the root walk proved.
-      decideWriter(policy, organizationId, a.approver);
-      const action = isPlainObject(a.requestedAction) ? a.requestedAction : undefined;
-      const scope = isPlainObject(a.scope) ? a.scope : undefined;
-      const resolution = isPlainObject(a.resolution) ? a.resolution : undefined;
-      const resolutionScope = resolution && isPlainObject(resolution.scope) ? resolution.scope : undefined;
+      decideWriter(policy, organizationId, approver);
+      const requestedAction = own(a, "requestedAction"), requestedScope = own(a, "scope"), resolutionValue = own(a, "resolution");
+      const action = isPlainObject(requestedAction) ? requestedAction : undefined;
+      const scope = isPlainObject(requestedScope) ? requestedScope : undefined;
+      const resolution = isPlainObject(resolutionValue) ? resolutionValue : undefined;
+      const resolutionScopeValue = resolution ? own(resolution, "scope") : undefined;
+      const resolutionScope = isPlainObject(resolutionScopeValue) ? resolutionScopeValue : undefined;
       const bindingDigest = hash(bindingBody(c));
-      if (!Number.isInteger(a.version) || a.version < 1
-        || a.organizationId !== organizationId || a.jobId !== jobId
-        || action?.action !== "control_not_applicable" || action.bindingDigest !== bindingDigest || scope?.bindingDigest !== bindingDigest
-        || scope.environment !== "synthetic-control-assessment" || resolutionScope?.action !== "control_not_applicable"
-        || resolutionScope.environment !== "synthetic-control-assessment")
+      const approvalVersion = own(a, "version");
+      if (!Number.isInteger(approvalVersion) || (approvalVersion as number) < 1
+        || own(a, "organizationId") !== organizationId || own(a, "jobId") !== jobId
+        || own(action, "action") !== "control_not_applicable" || own(action, "bindingDigest") !== bindingDigest
+        || own(scope, "bindingDigest") !== bindingDigest
+        || own(scope, "environment") !== "synthetic-control-assessment" || own(resolutionScope, "action") !== "control_not_applicable"
+        || own(resolutionScope, "environment") !== "synthetic-control-assessment")
         fail("CONTROL_APPROVAL_BINDING_MISMATCH", "Reviewer decision does not bind criterion/rule/scope/reason", 403);
-      const resolutionExpiry = resolveExpiryMillis(resolutionScope.expires_at);
+      const resolutionExpiry = resolveExpiryMillis(own(resolutionScope, "expires_at"));
       if (!Number.isFinite(resolutionExpiry) || resolutionExpiry <= Date.parse(asOf))
         fail("CONTROL_APPROVAL_NOT_EFFECTIVE", "Reviewer decision scope has missing, invalid or expired validity", 403);
-      if (resolutionExpiry > Date.parse(a.expiresAt))
+      if (resolutionExpiry > Date.parse(expiresAt as string))
         fail("CONTROL_APPROVAL_BINDING_MISMATCH", "Reviewer decision scope exceeds the approval expiry", 403);
       usedApprovals.set(a.id, a);
-      const reviewerDecision = {approvalId: a.id, approvalVersion: a.version, decisionDigest: hash(a), reviewer: frozenCopy(a.approver, copies),
+      const reviewerDecision = {approvalId: a.id, approvalVersion: approvalVersion as number, decisionDigest: hash(a),
+        reviewer: frozenCopy(approver as ControlActor, copies),
         authorityPolicy: {id: policy.id, version: policy.version, digest: hash(policy)}, bindingDigest};
       return {...base, disposition: "not_applicable", reason, checks: [], measure: null, missingEvidence: [],
         applicability: {kind: "outside_scope", reason, reviewerDecision}};
     }
-    if (c.reviewerApprovalId || c.applicabilityReason) fail("CONTROL_EXEMPTION_UNSUPPORTED", "Rule applies to this scope; exemption cannot be requested");
+    if (reviewerApprovalId || applicabilityReason) fail("CONTROL_EXEMPTION_UNSUPPORTED", "Rule applies to this scope; exemption cannot be requested");
     const checkIds = Object.values(c.checkEvidence).filter(Boolean);
     if (new Set(checkIds).size !== checkIds.length) fail("CONTROL_DUPLICATE_EVIDENCE", "A check observation cannot satisfy multiple checks");
     const checks = rule.requiredChecks.map<ControlResult["checks"][number]>(checkId => {
       const evidenceId = Object.hasOwn(c.checkEvidence, checkId) ? (c.checkEvidence[checkId] ?? null) : null;
       const e = evidenceId ? active(evidenceId, c.criterionId) : undefined;
-      const d = e && isPlainObject(e.observation.details) ? e.observation.details : undefined;
-      if (e && (!d || d.controlCheckId !== checkId || d.systemId !== c.scope.systemId || d.snapshotDigest !== c.scope.snapshotDigest || d.rulesetDigest !== c.ruleset.digest))
+      const details = e ? own(e.observation, "details") : undefined;
+      const d = isPlainObject(details) ? details : undefined;
+      if (e && (!d || own(d, "controlCheckId") !== checkId || own(d, "systemId") !== c.scope.systemId
+        || own(d, "snapshotDigest") !== c.scope.snapshotDigest || own(d, "rulesetDigest") !== c.ruleset.digest))
         fail("CONTROL_CHECK_BINDING", "Check evidence does not bind rule/check/system/snapshot");
       const outcome = e && ["strong", "authoritative"].includes(e.reliability)
         && (e.outcome === "supports" || e.outcome === "contradicts") ? e.outcome : "unknown";
@@ -275,55 +310,68 @@ export function evaluateControls(input: {
 }
 function isValidReviewerDecision(value: unknown): boolean {
   if (!isPlainObject(value)) return false;
-  return isNonBlankText(value.approvalId)
-    && Number.isInteger(value.approvalVersion) && (value.approvalVersion as number) >= 1
-    && isDigest(value.decisionDigest)
-    && isActor(value.reviewer)
-    && isPlainObject(value.authorityPolicy)
-    && isNonBlankText(value.authorityPolicy.id)
-    && Number.isInteger(value.authorityPolicy.version) && (value.authorityPolicy.version as number) >= 1
-    && isDigest(value.authorityPolicy.digest)
-    && isDigest(value.bindingDigest);
+  const approvalVersion = own(value, "approvalVersion"), authorityPolicy = own(value, "authorityPolicy");
+  const authorityVersion = own(authorityPolicy, "version");
+  return isNonBlankText(own(value, "approvalId"))
+    && Number.isInteger(approvalVersion) && (approvalVersion as number) >= 1
+    && isDigest(own(value, "decisionDigest"))
+    && isActor(own(value, "reviewer"))
+    && isPlainObject(authorityPolicy)
+    && isNonBlankText(own(authorityPolicy, "id"))
+    && Number.isInteger(authorityVersion) && (authorityVersion as number) >= 1
+    && isDigest(own(authorityPolicy, "digest"))
+    && isDigest(own(value, "bindingDigest"));
 }
 export function assertControlAssessmentIntegrity(record: ControlAssessment): void {
   const plain = ownDataOrFail(record, "CONTROL_ASSESSMENT_INTEGRITY", "Invalid control assessment record");
-  const {digest, ...body} = plain;
+  // Every field is read as an own property (see ownField), and the body is the record's
+  // own members other than its digest.
+  const digest = own(plain, "digest");
+  const body = Object.fromEntries(Object.keys(plain).filter(key => key !== "digest").map(key => [key, plain[key]]));
   const hash = boundedDigest();
-  if (plain.schemaVersion !== "1.0.0" || !isNonBlankText(plain.organizationId) || !isNonBlankText(plain.jobId)
-    || !Number.isInteger(plain.version) || (plain.version as number) < 1
-    || (plain.priorDigest !== null && !isDigest(plain.priorDigest))
-    || !isDigest(digest) || !isDigest(plain.requestDigest) || !isDigest(plain.policyDigest) || !isDigest(plain.inputDigest)
-    || !isCanonicalTimestamp(plain.evaluatedAt)
-    || !isPlainObject(plain.request) || !Array.isArray(plain.request.controls) || !plain.request.controls.length
-    || !Array.isArray(plain.results))
+  const version = own(plain, "version"), priorDigest = own(plain, "priorDigest"), requestDigest = own(plain, "requestDigest");
+  const request = own(plain, "request"), results = own(plain, "results");
+  const controls = own(request, "controls");
+  if (own(plain, "schemaVersion") !== "1.0.0" || !isNonBlankText(own(plain, "organizationId")) || !isNonBlankText(own(plain, "jobId"))
+    || !Number.isInteger(version) || (version as number) < 1
+    || (priorDigest !== null && !isDigest(priorDigest))
+    || !isDigest(digest) || !isDigest(requestDigest) || !isDigest(own(plain, "policyDigest")) || !isDigest(own(plain, "inputDigest"))
+    || !isCanonicalTimestamp(own(plain, "evaluatedAt"))
+    || !isPlainObject(request) || !Array.isArray(controls) || !controls.length
+    || !Array.isArray(results))
     fail("CONTROL_ASSESSMENT_INTEGRITY", "Invalid control assessment record");
-  if (hash(body) !== digest || hash(plain.request) !== plain.requestDigest) fail("CONTROL_ASSESSMENT_INTEGRITY", "Assessment digest mismatch");
-  const controls = plain.request.controls;
-  if (plain.results.length !== controls.length || plain.results.some((r,i)=>{ const requested = controls[i]; return !isPlainObject(r) || !isPlainObject(requested) || r.criterionId !== requested.criterionId; }))
+  if (hash(body) !== digest || hash(request) !== requestDigest) fail("CONTROL_ASSESSMENT_INTEGRITY", "Assessment digest mismatch");
+  if (results.length !== controls.length || results.some((r: unknown, i) => {
+    const requested: unknown = controls[i];
+    return !isPlainObject(r) || !isPlainObject(requested) || own(r, "criterionId") !== own(requested, "criterionId");
+  }))
     fail("CONTROL_ASSESSMENT_INTEGRITY", "Assessment result/request binding mismatch");
-  for (const r of plain.results as unknown as ControlResult[]) {
-    if (!isPlainObject(r) || typeof r.disposition !== "string"
-      || !(CONTROL_DISPOSITIONS as readonly string[]).includes(r.disposition)
-      || !Array.isArray(r.checks) || !Array.isArray(r.missingEvidence)
-      || !r.missingEvidence.every(isNonBlankText)
-      || !isPlainObject(r.applicability) || !isNonBlankText(r.applicability.reason))
+  for (const r of results as unknown[]) {
+    const disposition = own(r, "disposition"), checks = own(r, "checks"), missingEvidence = own(r, "missingEvidence");
+    const applicability = own(r, "applicability");
+    if (!isPlainObject(r) || typeof disposition !== "string"
+      || !(CONTROL_DISPOSITIONS as readonly string[]).includes(disposition)
+      || !Array.isArray(checks) || !Array.isArray(missingEvidence)
+      || !missingEvidence.every(isNonBlankText)
+      || !isPlainObject(applicability) || !isNonBlankText(own(applicability, "reason")))
       fail("CONTROL_ASSESSMENT_INTEGRITY", "Invalid control assessment result entry");
-    if (["met", "partially_met", "not_met"].includes(r.disposition)) {
-      if (r.applicability.kind !== "applicable" || r.applicability.reviewerDecision !== undefined
-        || !r.checks.every(c => isPlainObject(c) && typeof c.outcome === "string") || !isPlainObject(r.measure))
+    const kind = own(applicability, "kind"), reviewerDecision = own(applicability, "reviewerDecision"), measure = own(r, "measure");
+    if (["met", "partially_met", "not_met"].includes(disposition)) {
+      if (kind !== "applicable" || reviewerDecision !== undefined
+        || !checks.every((c: unknown) => isPlainObject(c) && typeof own(c, "outcome") === "string") || !isPlainObject(measure))
         fail("CONTROL_ASSESSMENT_INTEGRITY", "Known-evidence disposition/measure mismatch");
-      const met = r.checks.filter(c=>c.outcome === "supports").length;
-      const known = r.checks.filter(c=>c.outcome !== "unknown").length;
-      const expected = met === r.checks.length ? "met" : met === 0 ? "not_met" : "partially_met";
-      if (!r.checks.length || known !== r.checks.length || r.missingEvidence.length || r.disposition !== expected
-        || r.measure.met !== met || r.measure.known !== known || r.measure.required !== r.checks.length)
+      const met = checks.filter((c: unknown) => own(c, "outcome") === "supports").length;
+      const known = checks.filter((c: unknown) => own(c, "outcome") !== "unknown").length;
+      const expected = met === checks.length ? "met" : met === 0 ? "not_met" : "partially_met";
+      if (!checks.length || known !== checks.length || missingEvidence.length || disposition !== expected
+        || own(measure, "met") !== met || own(measure, "known") !== known || own(measure, "required") !== checks.length)
         fail("CONTROL_ASSESSMENT_INTEGRITY", "Known-evidence disposition/measure mismatch");
-    } else if (r.measure !== null
-      || (r.disposition === "unable_to_determine" && (!r.missingEvidence.length
-        || (r.applicability.kind !== "applicable" && r.applicability.kind !== "unknown")
-        || r.applicability.reviewerDecision !== undefined))
-      || (r.disposition === "not_applicable" && (!isValidReviewerDecision(r.applicability.reviewerDecision)
-        || r.applicability.kind !== "outside_scope" || r.checks.length !== 0 || r.missingEvidence.length)))
+    } else if (measure !== null
+      || (disposition === "unable_to_determine" && (!missingEvidence.length
+        || (kind !== "applicable" && kind !== "unknown")
+        || reviewerDecision !== undefined))
+      || (disposition === "not_applicable" && (!isValidReviewerDecision(reviewerDecision)
+        || kind !== "outside_scope" || checks.length !== 0 || missingEvidence.length)))
       fail("CONTROL_ASSESSMENT_INTEGRITY", "Unknown/non-applicable result invariant failed");
   }
 }

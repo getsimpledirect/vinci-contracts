@@ -25,20 +25,39 @@ const INDEX_KEY = /^(0|[1-9][0-9]*)$/u;
 /**
  * True only for an inert data tree: strings, finite numbers, booleans, null,
  * undefined, arrays and plain objects, at every nesting level. Refused anywhere in the tree:
- * a Proxy, an own accessor property, an own "toJSON" property, a prototype other than
- * Object.prototype or null (Array.prototype for arrays), a symbol key, a
- * non-enumerable key, a function, symbol or bigint value, NaN or an infinity, an
+ * a Proxy, a typed array, DataView, ArrayBuffer or SharedArrayBuffer, a boxed
+ * primitive, a module namespace object (each refused by its brand, whatever its
+ * prototype), an own accessor property, an own "toJSON" or "__proto__" property, a
+ * prototype other than Object.prototype or null (Array.prototype for arrays), a symbol
+ * key, a non-enumerable key, a function, symbol or bigint value, NaN or an infinity, an
  * undefined array element (an undefined object member is accepted), a sparse
  * array or an array with any key other than its length and a canonical index below
  * that length, a cycle, nesting deeper than MAX_DEPTH, an object with more than
  * MAX_ENTRIES entries, and more than MAX_VALUES values visited in all.
  * A Proxy, live or revoked, is refused before any operation that could trap or
- * throw on it, so guards call this before any other operation on their input.
+ * throw on it, so guards call this before any other operation on their input. Any
+ * other throw from the reflection the walk uses (a module namespace binding not yet
+ * initialized, for one) is a refusal too, never an error passed to the caller.
  * Work is linear in distinct objects and keys: an acyclic object reached again
  * through another parent is not walked twice.
  */
 export function isPlainDataTree(value: unknown): boolean {
-  return height(value, 0, [], new Map(), { visited: 0 }) !== REFUSED;
+  try {
+    return height(value, 0, [], new Map(), { visited: 0 }) !== REFUSED;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * The value of `record`'s own property `key`, or undefined when it has none: never a
+ * read through the prototype chain, so an accessor installed on a shared prototype
+ * cannot supply a field the caller's data does not carry. Meant for data
+ * isPlainDataTree has proven, whose own properties are all data properties.
+ */
+export function ownField(record: unknown, key: string): unknown {
+  if (record === null || typeof record !== "object" || !Object.hasOwn(record, key)) return undefined;
+  return (record as Record<string, unknown>)[key];
 }
 
 const REFUSED = -2;
@@ -63,6 +82,11 @@ function height(value: unknown, depth: number, ancestors: object[], proven: Map<
   // First, before anything that can trap or throw: a revoked Proxy makes Array.isArray
   // and Object.getPrototypeOf throw, and a live one answers through its traps.
   if (types.isProxy(object)) return REFUSED;
+  // Refused by brand, so a prototype changed to Object.prototype cannot pass one off as
+  // a record: a view's elements can change under a concurrent writer between reads, a
+  // boxed primitive serializes as its primitive, and a namespace binding can throw.
+  if (types.isArrayBufferView(object) || types.isAnyArrayBuffer(object) || types.isBoxedPrimitive(object)
+    || types.isModuleNamespaceObject(object)) return REFUSED;
   // A repeat on the current path is a cycle, refused at once; the depth cap alone
   // would walk every path of a branching cycle down to MAX_DEPTH.
   if (ancestors.includes(object)) return REFUSED;
@@ -88,6 +112,8 @@ function height(value: unknown, depth: number, ancestors: object[], proven: Map<
   for (const key of keys) {
     if (typeof key === "symbol") return REFUSED;
     if (key === "toJSON") return REFUSED;
+    // An own "__proto__" (as JSON.parse creates it) is never legitimate control data.
+    if (key === "__proto__") return REFUSED;
     const descriptor = Object.getOwnPropertyDescriptor(object, key);
     if (descriptor === undefined || !Object.hasOwn(descriptor, "value")) return REFUSED;
     if (array && key === "length") continue;

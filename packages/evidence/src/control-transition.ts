@@ -1,6 +1,6 @@
 import { isCanonicalTimestamp, isDigest, isNonBlankText } from "@getsimpledirect/vinci-contracts";
 import { controlDigest, ControlAssessmentError, type ControlActor } from "./control-assessment.ts";
-import { isPlainDataTree } from "./control-plain.ts";
+import { isPlainDataTree, ownField as own } from "./control-plain.ts";
 import { canonicalBudget } from "./control-canonical-size.ts";
 
 export interface ControlTransitionApplyRequest {
@@ -57,7 +57,8 @@ export function assertControlTransitionApplyRequest(value: unknown): asserts val
   }
   const record = value;
   const keys = Object.keys(record);
-  const { proposalId, idempotencyKey } = record;
+  // Read as own properties only: a missing field is absent, whatever a prototype defines.
+  const proposalId = own(record, "proposalId"), idempotencyKey = own(record, "idempotencyKey");
   if (keys.length !== 2 || !Object.hasOwn(record, "proposalId") || !Object.hasOwn(record, "idempotencyKey")
       || !isNonBlankText(proposalId) || !isNonBlankText(idempotencyKey)) {
     throw new ControlAssessmentError("TRANSITION_INVALID_REQUEST", "Only proposalId and idempotencyKey are accepted");
@@ -73,6 +74,8 @@ export function assertControlReassessmentReceipt(record: ControlReassessmentRece
   if (keys.length !== RECEIPT_KEYS.length || !RECEIPT_KEYS.every((k) => Object.hasOwn(r, k))) {
     throw new ControlAssessmentError("TRANSITION_RECEIPT_INTEGRITY", "Invalid native reassessment receipt");
   }
+  // Every receipt key is an own data property (checked just above); the approver's
+  // fields are read as own properties only.
   const { digest, ...body } = r;
   const {
     schemaVersion,
@@ -106,8 +109,8 @@ export function assertControlReassessmentReceipt(record: ControlReassessmentRece
       || !isDigest(approvalDigest)
       || !isPlainObject(approver)
       || Object.keys(approver).length !== 2
-      || !isNonBlankText(approver.kind)
-      || !isNonBlankText(approver.id)
+      || !isNonBlankText(own(approver, "kind"))
+      || !isNonBlankText(own(approver, "id"))
       || !isCanonicalTimestamp(recordedAt)
       || !isDigest(digest)) {
     throw new ControlAssessmentError("TRANSITION_RECEIPT_INTEGRITY", "Invalid native reassessment receipt");
