@@ -410,12 +410,36 @@ function nestedChain(depth) {
   return value;
 }
 
-/** Acyclic, with every level reachable twice: 2^levels paths over levels + 1 objects. */
+/**
+ * Acyclic, with every level reachable twice: 2^levels paths over levels + 1 objects.
+ * The walk charges shared data at every occurrence, so written out a DAG of L levels is
+ * 2^(L+1) - 1 values and 13 * 2^L - 11 bytes: within every limit up to 16 levels, over
+ * the value limit from 17. Each placement below keeps the DAG's deepest object within the
+ * 32-level depth cap, counting the levels of the guard input around it.
+ */
+const ACCEPTED_DAG_LEVELS = 16;
+/** Over the value limit written out, yet nested within the depth cap wherever it is placed here. */
+const OVERSIZED_DAG_LEVELS = 20;
 function sharedDag(levels) {
   const bottom = {};
   let root = bottom;
   for (let i = 0; i < levels; i += 1) root = { a: root, b: root };
   return { root, bottom };
+}
+
+/**
+ * An actor's extra member that brings the actor to 199,994 + `numbers` walked values.
+ * Ten arrays of 9,999 references to one {"":0}: each reference is 2 values, its empty key
+ * is charged nothing and its index key at most 7, so both size measures stay under
+ * 900,000 bytes and only the value count can refuse. Values: the actor, its kind and id,
+ * this record (4), the arrays (10 * 19,999), then `numbers` numbers.
+ */
+function valueBudgetExtra(numbers) {
+  const unit = { "": 0 };
+  const extra = {};
+  for (let i = 0; i < 10; i += 1) extra[`a${i}`] = new Array(9_999).fill(unit);
+  for (let i = 0; i < numbers; i += 1) extra[`n${i}`] = i;
+  return extra;
 }
 
 /**
@@ -1022,10 +1046,11 @@ const AUTHORITY_GUARDS = [
         },
         control: (fn) => {
           const f = controlWriterFixture();
-          // A 60-level shared DAG is valid data: accepted, in linear work.
+          // A 16-level shared DAG (deepest object at depth 17) is valid data within every limit,
+          // though 131,071 values written out: accepted, in linear work.
           return controlGuardAccepts(fn, f.policy, f.organizationId, f.actor) === true
             && controlGuardAccepts(fn, { ...f.policy, organizationId: "org-other" }, f.organizationId, f.actor) === false
-            && withinWalkBound(() => controlGuardAccepts(fn, { ...f.policy, extra: sharedDag(60).root }, f.organizationId, f.actor)) === true;
+            && withinWalkBound(() => controlGuardAccepts(fn, { ...f.policy, extra: sharedDag(ACCEPTED_DAG_LEVELS).root }, f.organizationId, f.actor)) === true;
         },
       },
       {
@@ -1051,7 +1076,8 @@ const AUTHORITY_GUARDS = [
           const refused = (actor) => () => controlRefusedWith("CONTROL_REVIEWER_UNAUTHORIZED", () => fn(f.policy, f.organizationId, actor));
           const cyclic = { ...f.actor };
           cyclic.self = cyclic;
-          const { root, bottom } = sharedDag(40);
+          // The cycle closes at depth 22, under the depth cap, so the walk reaches it.
+          const { root, bottom } = sharedDag(20);
           bottom.back = root;
           return [
             ["toJSON presenting the granted reviewer", refused({ kind: f.actor.kind, id: "attacker", toJSON: () => f.actor })],
@@ -1073,12 +1099,9 @@ const AUTHORITY_GUARDS = [
             ["granted reviewer with an undefined array element", refused({ ...f.actor, extra: [1, undefined] })],
             ["granted reviewer with 10,001 entries in one object", refused({ ...f.actor,
               extra: Object.fromEntries(Array.from({ length: 10_001 }, (_, i) => [`k${i}`, i])) })],
-            // The walk visits actor, kind, id, root, 20 arrays, 20 * 9,998 elements and 17 numbers:
-            // 200,001 values, one over the budget.
-            ["granted reviewer one value over the walk budget", refused({ ...f.actor, extra: Object.fromEntries([
-              ...Array.from({ length: 20 }, (_, i) => [`a${i}`, new Array(9_998).fill(0)]),
-              ...Array.from({ length: 17 }, (_, i) => [`n${i}`, i]),
-            ]) })],
+            // 200,001 values, one over the budget, with both sizes under their limit; the
+            // positive control accepts the same actor at 200,000.
+            ["granted reviewer one value over the walk budget", refused({ ...f.actor, extra: valueBudgetExtra(7) })],
             ["granted reviewer with a cycle inside shared data", () => withinWalkBound(refused({ ...f.actor, extra: root }))],
           ];
         },
@@ -1088,9 +1111,12 @@ const AUTHORITY_GUARDS = [
         },
         control: (fn) => {
           const f = controlWriterFixture();
+          // A 16-level shared DAG (deepest object at depth 17) is accepted in linear work, and an
+          // actor of exactly 200,000 values is accepted.
           return controlGuardAccepts(fn, f.policy, f.organizationId, f.actor) === true
             && controlGuardAccepts(fn, f.policy, f.organizationId, { kind: "user", id: "outsider" }) === false
-            && withinWalkBound(() => controlGuardAccepts(fn, f.policy, f.organizationId, { ...f.actor, extra: sharedDag(60).root })) === true;
+            && withinWalkBound(() => controlGuardAccepts(fn, f.policy, f.organizationId, { ...f.actor, extra: sharedDag(ACCEPTED_DAG_LEVELS).root })) === true
+            && controlGuardAccepts(fn, f.policy, f.organizationId, { ...f.actor, extra: valueBudgetExtra(6) }) === true;
         },
       },
       {
@@ -1112,19 +1138,23 @@ const AUTHORITY_GUARDS = [
             ["revoked proxy", refused(revokedProxy())],
             ["sparse scope evidenceIds", refused(sparseScope)],
             ["cycle in evidence details", refused(cyclic)],
-            // Valid, but its canonical text is about 2^61 bytes: refused by size before hashing.
-            ["shared data in the digested policy", () => withinWalkBound(() => controlRefusedWith("CONTROL_INPUT_TOO_LARGE",
-              () => fn({ ...f, policy: { ...f.policy, extra: sharedDag(60).root } })))],
-            ["shared data in digested evidence", () => withinWalkBound(() => controlRefusedWith("CONTROL_INPUT_TOO_LARGE",
-              () => fn({ ...f, evidence: f.evidence.map((e, i) => (i === 0 ? { ...e, extra: sharedDag(60).root } : e)) })))],
+            // Valid, and nested within the depth cap (deepest object at depth 22 and 23), but
+            // 2^21 - 1 values written out: the walk charges shared data at every occurrence, so it
+            // refuses with the guard's code before any digest. Uncharged, the digest budget would
+            // answer instead (CONTROL_INPUT_TOO_LARGE), and this row would fail.
+            ["shared data in the digested policy", () => withinWalkBound(() => controlRefusedWith("CONTROL_INVALID_INPUT",
+              () => fn({ ...f, policy: { ...f.policy, extra: sharedDag(OVERSIZED_DAG_LEVELS).root } })))],
+            ["shared data in digested evidence", () => withinWalkBound(() => controlRefusedWith("CONTROL_INVALID_INPUT",
+              () => fn({ ...f, evidence: f.evidence.map((e, i) => (i === 0 ? { ...e, extra: sharedDag(OVERSIZED_DAG_LEVELS).root } : e)) })))],
           ];
         },
         call: (fn, hostile) => evaluateControlsGrants(fn, hostile, "met"),
         control: (fn) => {
-          // Unused evidence is walked but not digested, so shared data there is accepted in linear work.
+          // Unused evidence is walked but not digested, so shared data there within the walk's
+          // limits (a 16-level DAG, deepest object at depth 20) is accepted in linear work.
           const withShared = controlEvalFixture("met");
           withShared.evidence.push({ id: "ev-unused", criterionIds: [], outcome: "supports", reliability: "strong",
-            observation: { details: sharedDag(50).root } });
+            observation: { details: sharedDag(ACCEPTED_DAG_LEVELS).root } });
           return evaluateControlsGrants(fn, controlEvalFixture("met"), "met") === true
             && evaluateControlsGrants(fn, { ...controlEvalFixture("met"), evidence: [] }, "met") === false
             && withinWalkBound(() => evaluateControlsGrants(fn, withShared, "met")) === true;
@@ -1220,8 +1250,10 @@ const AUTHORITY_GUARDS = [
             ["getter presenting the sealed evaluatedAt", refused(withGetter(sealed, "evaluatedAt"))],
             ["revoked proxy", refused(revokedProxy())],
             ["re-sealed sparse evidenceIds", refused({ ...sparseBody, digest: controlSha256(sparseBody) })],
-            ["shared data in the digested request", () => withinWalkBound(() => controlRefusedWith("CONTROL_INPUT_TOO_LARGE",
-              () => fn({ ...sealed, request: { ...sealed.request, extra: sharedDag(60).root } })))],
+            // Nested within the depth cap (deepest object at depth 22), but 2^21 - 1 values written
+            // out: refused by the walk with the guard's code before any digest is compared.
+            ["shared data in the digested request", () => withinWalkBound(() => controlRefusedWith("CONTROL_ASSESSMENT_INTEGRITY",
+              () => fn({ ...sealed, request: { ...sealed.request, extra: sharedDag(OVERSIZED_DAG_LEVELS).root } })))],
           ];
         },
         call: (fn, hostile) => controlGuardAccepts(fn, hostile),

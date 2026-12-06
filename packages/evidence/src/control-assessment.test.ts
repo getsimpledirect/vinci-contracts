@@ -1244,6 +1244,46 @@ describe("control guards refuse binary, boxed and namespace objects by brand", (
     expect(plain).toBe(true);
     expect(control.calls).toBe(1);
   });
+
+  // JSON.rawJSON exists from Node 21. Where it is absent the test is skipped, so it never
+  // passes vacuously where it is present.
+  const rawJSON = (JSON as typeof JSON & { rawJSON?: (text: string) => object }).rawJSON;
+
+  it.skipIf(typeof rawJSON !== "function")("refuses a raw JSON object as a member or as the actor", () => {
+    const make = defined(rawJSON, "JSON.rawJSON");
+    const { input } = fixture();
+    // "1e400" is written out verbatim and read back as Infinity; "1" would read back as 1.
+    for (const text of ["1e400", "1"]) {
+      const raw = make(text);
+      // In shape it is plain data: a frozen null-prototype record with one own string field.
+      expect(Object.getPrototypeOf(raw)).toBeNull();
+      expect(Object.isFrozen(raw)).toBe(true);
+      expect(Object.keys(raw)).toEqual(["rawJSON"]);
+      expect(isPlainDataTree(raw)).toBe(false);
+      expect(isPlainDataTree({ extra: raw })).toBe(false);
+      expectRefusal(writerWith(raw), "CONTROL_REVIEWER_UNAUTHORIZED");
+      expectRefusal(() => assertControlWriter(input.policy, input.organizationId, raw as unknown as ControlActor),
+        "CONTROL_REVIEWER_UNAUTHORIZED");
+      const s = fixture();
+      Object.assign(s.observation("met-scope").observation, { score: raw });
+      expectRefusal(() => evaluateControls(s.input), "CONTROL_INVALID_INPUT");
+    }
+  });
+
+  it("accepts a plain look-alike of a raw JSON object, on either prototype", () => {
+    const lookAlikes: object[] = [
+      { rawJSON: "1" },
+      Object.freeze(Object.assign(Object.create(null) as Record<string, unknown>, { rawJSON: "1" })),
+    ];
+    for (const lookAlike of lookAlikes) {
+      expect(isPlainDataTree(lookAlike)).toBe(true);
+      expect(isPlainDataTree({ extra: lookAlike })).toBe(true);
+      expect(writerWith(lookAlike)).not.toThrow();
+      const s = fixture();
+      Object.assign(s.observation("met-scope").observation, { score: lookAlike });
+      expect(evaluateControls(s.input).results).toHaveLength(5);
+    }
+  });
 });
 
 describe("control guards turn a throw from reflection into their own refusal", () => {

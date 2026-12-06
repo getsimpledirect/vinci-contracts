@@ -31,15 +31,18 @@ export const MAX_VALUES = 200_000;
  */
 export const MAX_RECORD_BYTES = 1_000_000;
 const INDEX_KEY = /^(0|[1-9][0-9]*)$/u;
+// JSON.isRawJSON (Node 21 and later) is not in this TypeScript lib. This is the same JSON
+// object, so the walk reads the function from it at every check, never a copy taken at load.
+const json = JSON as typeof JSON & { isRawJSON?: (value: unknown) => boolean };
 
 /**
  * True only for an inert data tree: strings, finite numbers, booleans, null, arrays
  * and plain objects, at every nesting level. Refused anywhere in the tree:
  * a Proxy, a typed array, DataView, ArrayBuffer or SharedArrayBuffer, a boxed
- * primitive, a module namespace object (each refused by its brand, whatever its
- * prototype), an own accessor property, an own "toJSON" or "__proto__" property, a
- * prototype other than Object.prototype or null (Array.prototype for arrays), a symbol
- * key, a non-enumerable key, a function, symbol, bigint or undefined value (as an
+ * primitive, a module namespace object, a raw JSON object (each refused by its brand,
+ * whatever its prototype), an own accessor property, an own "toJSON" or "__proto__"
+ * property, a prototype other than Object.prototype or null (Array.prototype for
+ * arrays), a symbol key, a non-enumerable key, a function, symbol, bigint or undefined value (as an
  * array element or an object member alike), NaN or an infinity, a sparse array or an
  * array with any key other than its length and a canonical index below that length,
  * a cycle, an object deeper than MAX_DEPTH, an object with more than MAX_ENTRIES own
@@ -124,6 +127,10 @@ function walk(value: unknown, depth: number, ancestors: object[], proven: Map<ob
   // boxed primitive serializes as its primitive, and a namespace binding can throw.
   if (types.isArrayBufferView(object) || types.isAnyArrayBuffer(object) || types.isBoxedPrimitive(object)
     || types.isModuleNamespaceObject(object)) return REFUSED;
+  // A raw JSON object (JSON.rawJSON) is a frozen null-prototype record with one own string
+  // field, but the serializer writes that string out verbatim: the snapshot read
+  // rawJSON("1e400") back as Infinity and refused it. Refused by brand, asked at check time.
+  if (typeof json.isRawJSON === "function" && json.isRawJSON(object)) return REFUSED;
   // A repeat on the current path is a cycle, refused at once; the depth cap alone
   // would walk every path of a branching cycle down to MAX_DEPTH.
   for (let i = 0; i < ancestors.length; i += 1) if (ancestors[i] === object) return REFUSED;
