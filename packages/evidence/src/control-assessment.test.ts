@@ -1,7 +1,10 @@
 import { describe, expect, it } from "vitest";
+import { assertSchemaMetaComplete } from "@getsimpledirect/vinci-contracts";
 import {
   assertControlAssessmentIntegrity,
   assertControlWriter,
+  CONTROL_ASSESSMENT_REQUEST_SCHEMA_META,
+  CONTROL_ASSESSMENT_SCHEMA_META,
   ControlAssessmentError,
   controlBindingDigest,
   controlDigest,
@@ -231,6 +234,12 @@ describe("native control assessment", () => {
       s.approval.expiresAt = "2026-12-03T12:15:00.000Z";
     }],
     ["exemption on an applicable rule", "CONTROL_EXEMPTION_UNSUPPORTED", s => { s.controls.met.reviewerApprovalId = s.approval.id; }],
+    ["empty check evidence string", "CONTROL_INVALID_INPUT", s => { s.controls.met.checkEvidence.primary = ""; }],
+    ["empty applicability reason on applicable rule", "CONTROL_INVALID_INPUT", s => { s.controls.met.applicabilityReason = ""; }],
+    ["empty reviewer approval ID on applicable rule", "CONTROL_INVALID_INPUT", s => { s.controls.met.reviewerApprovalId = ""; }],
+    ["empty control list", "CONTROL_INVALID_INPUT", s => { s.input.request.controls = []; }],
+    ["invalid policy version", "CONTROL_INVALID_INPUT", s => { s.input.policy.version = 0; }],
+    ["duplicate scope evidence ID", "CONTROL_INVALID_INPUT", s => { s.controls.met.scope.evidenceIds.push("met-scope"); }],
     ["same observation reused across checks", "CONTROL_DUPLICATE_EVIDENCE", s => { s.controls.met.checkEvidence.secondary = "met-primary"; }],
     ["check observation not bound to the check", "CONTROL_CHECK_BINDING", s => { s.controls.met.checkEvidence.secondary = "met-scope"; }],
   ];
@@ -248,6 +257,21 @@ describe("native control assessment", () => {
     expect(() => assertControlWriter(input.policy, input.organizationId, reviewer)).not.toThrow();
     expectRefusal(() => assertControlWriter(input.policy, "org-other", reviewer), "CONTROL_REVIEWER_UNAUTHORIZED");
   });
+
+  it("refuses hostile prototype, proxy, and sparse-array inputs cleanly", () => {
+    const { input } = fixture();
+    const reviewer = { kind: "user", id: "reviewer-synthetic" };
+    const inheritedActor = Object.create(reviewer) as typeof reviewer;
+    expectRefusal(() => assertControlWriter(input.policy, input.organizationId, inheritedActor), "CONTROL_REVIEWER_UNAUTHORIZED");
+    const inheritedPolicy = Object.create(input.policy) as typeof input.policy;
+    expectRefusal(() => assertControlWriter(inheritedPolicy, input.organizationId, reviewer), "CONTROL_REVIEWER_UNAUTHORIZED");
+    const proxyInput = new Proxy({}, { get() { throw new Error("trap"); } }) as Parameters<typeof evaluateControls>[0];
+    expectRefusal(() => evaluateControls(proxyInput), "CONTROL_INVALID_INPUT");
+
+    const s = fixture();
+    s.controls.met.scope.evidenceIds = new Array(1) as unknown as string[];
+    expectRefusal(() => evaluateControls(s.input), "CONTROL_INVALID_INPUT");
+  });
 });
 
 describe("control assessment integrity", () => {
@@ -261,15 +285,36 @@ describe("control assessment integrity", () => {
       result.criterionId === "met" ? { ...result, measure: { met: 1, known: 2, required: 2 } } : result) })],
     ["recomputed digest over an inconsistent disposition", record => reseal({ ...record, results: record.results.map(result =>
       result.criterionId === "met" ? { ...result, disposition: "partially_met" } : result) })],
+    ["recomputed digest over an unknown disposition", record => reseal({ ...record, results: record.results.map(result =>
+      result.criterionId === "uncertain" ? { ...result, disposition: "invented" as ControlAssessment["results"][number]["disposition"] } : result) })],
     ["unknown result with no missing evidence", record => reseal({ ...record, results: record.results.map(result =>
       result.criterionId === "uncertain" ? { ...result, missingEvidence: [] } : result) })],
     ["exemption without its reviewer decision", record => reseal({ ...record, results: record.results.map(result =>
       result.criterionId === "outside" ? { ...result, applicability: { kind: "outside_scope", reason: result.reason } } : result) })],
+    ["empty controls and results", record => reseal({ ...record, request: { ...record.request, controls: [] }, requestDigest: controlDigest({ ...record.request, controls: [] }), results: [] })],
+    ["met result with outside_scope applicability", record => reseal({ ...record, results: record.results.map(result =>
+      result.criterionId === "met" ? { ...result, applicability: { kind: "outside_scope", reason: "wrong" } } : result) })],
+    ["not_applicable result with incomplete reviewer decision", record => reseal({ ...record, results: record.results.map(result =>
+      result.criterionId === "outside" ? { ...result, applicability: { kind: "outside_scope", reason: result.reason, reviewerDecision: { approvalId: "a" } as unknown as NonNullable<typeof result.applicability.reviewerDecision> } } : result) })],
   ];
 
   it.each(cases)("refuses %s", (_name, alter) => {
     const record = assess();
     expect(() => assertControlAssessmentIntegrity(record)).not.toThrow();
     expectRefusal(() => assertControlAssessmentIntegrity(alter(record)), "CONTROL_ASSESSMENT_INTEGRITY");
+  });
+
+  it("refuses hostile null and proxy assessment records cleanly", () => {
+    expectRefusal(() => assertControlAssessmentIntegrity(null as unknown as ControlAssessment), "CONTROL_ASSESSMENT_INTEGRITY");
+    const proxy = new Proxy({}, { get() { throw new Error("trap"); } }) as ControlAssessment;
+    expectRefusal(() => assertControlAssessmentIntegrity(proxy), "CONTROL_ASSESSMENT_INTEGRITY");
+  });
+
+  it("exports complete closed SchemaMeta contracts", () => {
+    for (const meta of [CONTROL_ASSESSMENT_REQUEST_SCHEMA_META, CONTROL_ASSESSMENT_SCHEMA_META]) {
+      expect(() => assertSchemaMetaComplete(meta)).not.toThrow();
+      expect(meta.unknownFields).toBe("reject");
+      expect(meta.malformedData).toBe("fail-closed");
+    }
   });
 });

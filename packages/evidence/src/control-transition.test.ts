@@ -1,7 +1,10 @@
 import { describe, expect, it } from "vitest";
+import { assertSchemaMetaComplete } from "@getsimpledirect/vinci-contracts";
 import {
   assertControlReassessmentReceipt,
   assertControlTransitionApplyRequest,
+  CONTROL_REASSESSMENT_RECEIPT_SCHEMA_META,
+  CONTROL_TRANSITION_APPLY_REQUEST_SCHEMA_META,
   ControlAssessmentError,
   controlDigest,
   type ControlReassessmentReceipt,
@@ -41,8 +44,13 @@ describe("control transition apply request", () => {
     ["array", [request.proposalId, request.idempotencyKey]],
     ["extra key", { ...request, extra: true }],
     ["missing own proposal ID", Object.assign(Object.create({ proposalId: request.proposalId }), { idempotencyKey: request.idempotencyKey, extra: true })],
+    ["inherited fields only", Object.create(request)],
+    ["__proto__ key", JSON.parse('{"__proto__":{"polluted":true},"proposalId":"proposal-synthetic","idempotencyKey":"transition-synthetic"}')],
+    ["throwing proxy", new Proxy({}, { get() { throw new Error("trap"); } })],
     ["empty proposal ID", { ...request, proposalId: "" }],
+    ["whitespace proposal ID", { ...request, proposalId: "   " }],
     ["empty idempotency key", { ...request, idempotencyKey: "" }],
+    ["whitespace idempotency key", { ...request, idempotencyKey: "   " }],
   ];
 
   it.each(invalid)("refuses %s", (_name, value) => {
@@ -55,6 +63,13 @@ describe("control reassessment receipt", () => {
   const invalid: Array<[string, (value: ControlReassessmentReceipt) => ControlReassessmentReceipt]> = [
     ["assessment version skips a step", value => reseal({ ...value, assessmentVersion: value.priorAssessmentVersion + 2 })],
     ["policy version skips a step", value => reseal({ ...value, policyVersion: value.fromPolicyVersion + 2 })],
+    ["stringified version coercion", value => reseal({ ...value, priorAssessmentVersion: "1" as unknown as number, assessmentVersion: "11" as unknown as number })],
+    ["missing required fields on resealed partial receipt", () => reseal({ schemaVersion: "1.0.0", fromPolicyVersion: 0, policyVersion: 1, priorAssessmentVersion: 0, assessmentVersion: 1 } as unknown as ControlReassessmentReceipt)],
+    ["extra unknown field on resealed receipt", value => reseal({ ...value, extra: true } as unknown as ControlReassessmentReceipt)],
+    ["non-canonical recordedAt on resealed receipt", value => reseal({ ...value, recordedAt: "2026-12-03" })],
+    ["non-digest assessmentDigest on resealed receipt", value => reseal({ ...value, assessmentDigest: "not-a-digest" })],
+    ["null receipt", () => null as unknown as ControlReassessmentReceipt],
+    ["throwing proxy receipt", () => new Proxy({}, { get() { throw new Error("trap"); } }) as ControlReassessmentReceipt],
     ["recorded time is tampered with", value => ({ ...value, recordedAt: "2026-12-03T12:00:01.000Z" })],
   ];
 
@@ -62,5 +77,13 @@ describe("control reassessment receipt", () => {
     const value = receipt();
     expect(() => assertControlReassessmentReceipt(value)).not.toThrow();
     expectRefusal(() => assertControlReassessmentReceipt(alter(value)), "TRANSITION_RECEIPT_INTEGRITY");
+  });
+
+  it("exports complete closed SchemaMeta contracts", () => {
+    for (const meta of [CONTROL_TRANSITION_APPLY_REQUEST_SCHEMA_META, CONTROL_REASSESSMENT_RECEIPT_SCHEMA_META]) {
+      expect(() => assertSchemaMetaComplete(meta)).not.toThrow();
+      expect(meta.unknownFields).toBe("reject");
+      expect(meta.malformedData).toBe("fail-closed");
+    }
   });
 });

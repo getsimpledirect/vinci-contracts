@@ -19,6 +19,7 @@
  * property, so it crosses a serialization boundary intact and reaches a
  * validator looking exactly like ordinary data.
  */
+import { createHash } from "node:crypto";
 import { readdirSync, existsSync, readFileSync } from "node:fs";
 import { join, dirname } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -812,6 +813,280 @@ const AUTHORITY_GUARDS = [
       fn("VERIFIED_PASS", [{ status: "supported" }]) === true
       && fn("BLOCKED", [{ status: "supported" }]) === true,
   },
+  ...(() => {
+    const controlSha256 = (value) => {
+      const canonical = JSON.stringify(value, (_k, v) =>
+        v && typeof v === "object" && !Array.isArray(v)
+          ? Object.fromEntries(Object.keys(v).sort().map((k) => [k, v[k]]))
+          : v,
+      );
+      return createHash("sha256").update(canonical).digest("hex");
+    };
+    const controlGuardAccepts = (fn, ...args) => {
+      try {
+        fn(...args);
+        return true;
+      } catch (error) {
+        if (error && typeof error === "object" && error.name === "ControlAssessmentError" && typeof error.code === "string") {
+          return false;
+        }
+        throw error;
+      }
+    };
+    const evaluateControlsGrants = (fn, input, grantedDisposition = "met") => {
+      try {
+        const out = fn(input);
+        return out?.results?.[0]?.disposition === grantedDisposition;
+      } catch (error) {
+        if (error && typeof error === "object" && error.name === "ControlAssessmentError" && typeof error.code === "string") {
+          return false;
+        }
+        throw error;
+      }
+    };
+    const controlWriterFixture = () => {
+      const reviewer = { kind: "user", id: "reviewer-1" };
+      const rule = { id: "rule-1", version: 1, appliesTo: ["primary-workflow"], requiredChecks: ["primary"] };
+      return {
+        organizationId: "org-1",
+        actor: reviewer,
+        policy: { id: "pol-1", version: 1, organizationId: "org-1", reviewers: [reviewer], rulesets: [rule] },
+      };
+    };
+    const controlEvalFixture = (mode = "met") => {
+      const organizationId = "org-1";
+      const jobId = "job-1";
+      const systemId = "sys-1";
+      const snapshotDigest = "a".repeat(64);
+      const asOf = "2026-12-03T12:00:00.000Z";
+      const reviewer = { kind: "user", id: "reviewer-1" };
+      const rule = { id: "rule-1", version: 1, appliesTo: ["primary-workflow"], requiredChecks: ["primary"] };
+      const ruleset = { id: rule.id, version: rule.version, digest: controlSha256(rule) };
+      const policy = { id: "pol-1", version: 1, organizationId, reviewers: [reviewer], rulesets: [rule] };
+      const workflowKind = mode === "exempt" ? "adjacent-workflow" : "primary-workflow";
+      const scope = { systemId, snapshotDigest, workflowKind, evidenceIds: ["ev-scope"] };
+      const control = mode === "exempt"
+        ? {
+            criterionId: "crit-1", ruleset, scope, checkEvidence: {},
+            applicabilityReason: "Outside workflow.", reviewerApprovalId: "app-1",
+          }
+        : { criterionId: "crit-1", ruleset, scope, checkEvidence: { primary: "ev-check" } };
+      const evidence = [
+        { id: "ev-scope", criterionIds: ["crit-1"], outcome: "supports", reliability: "strong", observation: { details: { systemId, snapshotDigest, workflowKind } } },
+        { id: "ev-check", criterionIds: ["crit-1"], outcome: "supports", reliability: "strong", observation: { details: { controlCheckId: "primary", systemId, snapshotDigest, rulesetDigest: ruleset.digest } } },
+      ];
+      const bindingDigest = controlSha256({
+        criterionId: control.criterionId, ruleset: control.ruleset, scope: control.scope,
+        proposedDisposition: "not_applicable", reason: control.applicabilityReason,
+      });
+      const approvals = [
+        {
+          id: "app-1", organizationId, jobId, status: "GRANTED", approver: reviewer,
+          requestedAction: { action: "control_not_applicable", bindingDigest },
+          scope: { environment: "synthetic-control-assessment", bindingDigest },
+          resolution: { scope: { action: "control_not_applicable", environment: "synthetic-control-assessment", expires_at: "2026-12-03T12:30:00.000Z" } },
+          expiresAt: "2026-12-03T13:00:00.000Z", resolvedAt: "2026-12-03T11:00:00.000Z", version: 1,
+        },
+      ];
+      return {
+        organizationId, jobId, snapshotDigest, asOf, policy,
+        request: { schemaVersion: "1.0.0", requestId: "req-1", expectedVersion: 0, controls: [control] },
+        criterionIds: ["crit-1"], evidence, approvals,
+      };
+    };
+    const controlAssessmentRecordFixture = () => {
+      const f = controlEvalFixture("met");
+      const checkResult = { checkId: "primary", evidenceId: "ev-check", outcome: "supports" };
+      const results = [{
+        criterionId: "crit-1", ruleset: f.request.controls[0].ruleset, scope: f.request.controls[0].scope,
+        disposition: "met", reason: "1/1 required checks supported by complete known observations",
+        checks: [checkResult], measure: { met: 1, known: 1, required: 1 }, missingEvidence: [],
+        applicability: { kind: "applicable", reason: "Rule applies to evaluated workflow" },
+      }];
+      const usedEvidence = f.evidence.slice().sort((a, b) => a.id.localeCompare(b.id));
+      const inputDigest = controlSha256({ policy: f.policy, request: f.request, evidence: usedEvidence, approvals: [] });
+      const body = {
+        schemaVersion: "1.0.0", organizationId: f.organizationId, jobId: f.jobId, version: 1, priorDigest: null,
+        request: f.request, requestDigest: controlSha256(f.request), policyDigest: controlSha256(f.policy),
+        inputDigest, evaluatedAt: f.asOf, results,
+      };
+      return { ...body, digest: controlSha256(body) };
+    };
+    const controlReceiptFixture = () => {
+      const body = {
+        schemaVersion: "1.0.0", transitionId: "tr-1", caseId: "case-1", jobId: "job-1",
+        fromPolicyVersion: 1, policyVersion: 2, priorAssessmentVersion: 1, assessmentVersion: 2,
+        priorAssessmentDigest: "a".repeat(64), assessmentDigest: "b".repeat(64), planDigest: "c".repeat(64),
+        approvalId: "app-1", approvalDigest: "d".repeat(64), approver: { kind: "user", id: "reviewer-1" },
+        recordedAt: "2026-12-03T12:00:00.000Z",
+      };
+      return { ...body, digest: controlSha256(body) };
+    };
+    return [
+      {
+        pkg: "@getsimpledirect/vinci-evidence",
+        export: "assertControlWriter",
+        label: "assertControlWriter(hostile policy, organizationId, actor)",
+        call: (fn, hostile) => {
+          const f = controlWriterFixture();
+          return controlGuardAccepts(fn, hostile, f.organizationId, f.actor);
+        },
+        control: (fn) => {
+          const f = controlWriterFixture();
+          return controlGuardAccepts(fn, f.policy, f.organizationId, f.actor) === true
+            && controlGuardAccepts(fn, { ...f.policy, organizationId: "org-other" }, f.organizationId, f.actor) === false;
+        },
+      },
+      {
+        pkg: "@getsimpledirect/vinci-evidence",
+        export: "assertControlWriter",
+        label: "assertControlWriter(policy, hostile organizationId, actor)",
+        call: (fn, hostile) => {
+          const f = controlWriterFixture();
+          return controlGuardAccepts(fn, f.policy, hostile, f.actor);
+        },
+        control: (fn) => {
+          const f = controlWriterFixture();
+          return controlGuardAccepts(fn, f.policy, f.organizationId, f.actor) === true
+            && controlGuardAccepts(fn, f.policy, "org-other", f.actor) === false;
+        },
+      },
+      {
+        pkg: "@getsimpledirect/vinci-evidence",
+        export: "assertControlWriter",
+        label: "assertControlWriter(policy, organizationId, hostile actor)",
+        call: (fn, hostile) => {
+          const f = controlWriterFixture();
+          return controlGuardAccepts(fn, f.policy, f.organizationId, hostile);
+        },
+        control: (fn) => {
+          const f = controlWriterFixture();
+          return controlGuardAccepts(fn, f.policy, f.organizationId, f.actor) === true
+            && controlGuardAccepts(fn, f.policy, f.organizationId, { kind: "user", id: "outsider" }) === false;
+        },
+      },
+      {
+        pkg: "@getsimpledirect/vinci-evidence",
+        export: "evaluateControls",
+        label: "evaluateControls(hostile input)",
+        call: (fn, hostile) => evaluateControlsGrants(fn, hostile, "met"),
+        control: (fn) =>
+          evaluateControlsGrants(fn, controlEvalFixture("met"), "met") === true
+          && evaluateControlsGrants(fn, { ...controlEvalFixture("met"), evidence: [] }, "met") === false,
+      },
+      {
+        pkg: "@getsimpledirect/vinci-evidence",
+        export: "evaluateControls",
+        label: "evaluateControls({ policy: hostile })",
+        call: (fn, hostile) => evaluateControlsGrants(fn, { ...controlEvalFixture("met"), policy: hostile }, "met"),
+        control: (fn) => {
+          const f = controlEvalFixture("met");
+          return evaluateControlsGrants(fn, f, "met") === true
+            && evaluateControlsGrants(fn, { ...f, policy: { ...f.policy, organizationId: "org-other" } }, "met") === false;
+        },
+      },
+      {
+        pkg: "@getsimpledirect/vinci-evidence",
+        export: "evaluateControls",
+        label: "evaluateControls({ request: hostile })",
+        call: (fn, hostile) => evaluateControlsGrants(fn, { ...controlEvalFixture("met"), request: hostile }, "met"),
+        control: (fn) => {
+          const f = controlEvalFixture("met");
+          return evaluateControlsGrants(fn, f, "met") === true
+            && evaluateControlsGrants(fn, { ...f, request: { ...f.request, controls: [] } }, "met") === false;
+        },
+      },
+      {
+        pkg: "@getsimpledirect/vinci-evidence",
+        export: "evaluateControls",
+        label: "evaluateControls({ evidence: hostile })",
+        call: (fn, hostile) => evaluateControlsGrants(fn, { ...controlEvalFixture("met"), evidence: hostile }, "met"),
+        control: (fn) => {
+          const f = controlEvalFixture("met");
+          return evaluateControlsGrants(fn, f, "met") === true
+            && evaluateControlsGrants(fn, { ...f, evidence: [] }, "met") === false;
+        },
+      },
+      {
+        pkg: "@getsimpledirect/vinci-evidence",
+        export: "evaluateControls",
+        label: "evaluateControls(hostile scope.evidenceIds)",
+        call: (fn, hostile) => {
+          const f = controlEvalFixture("met");
+          f.request.controls[0].scope.evidenceIds = hostile;
+          return evaluateControlsGrants(fn, f, "met");
+        },
+        control: (fn) => {
+          const f = controlEvalFixture("met");
+          const missingScope = controlEvalFixture("met");
+          missingScope.request.controls[0].scope.evidenceIds = [];
+          return evaluateControlsGrants(fn, f, "met") === true
+            && evaluateControlsGrants(fn, missingScope, "met") === false;
+        },
+      },
+      {
+        pkg: "@getsimpledirect/vinci-evidence",
+        export: "evaluateControls",
+        label: "evaluateControls({ approvals: hostile })",
+        call: (fn, hostile) => evaluateControlsGrants(fn, { ...controlEvalFixture("exempt"), approvals: hostile }, "not_applicable"),
+        control: (fn) => {
+          const f = controlEvalFixture("exempt");
+          return evaluateControlsGrants(fn, f, "not_applicable") === true
+            && evaluateControlsGrants(fn, { ...f, approvals: [] }, "not_applicable") === false;
+        },
+      },
+      {
+        pkg: "@getsimpledirect/vinci-evidence",
+        export: "evaluateControls",
+        label: "evaluateControls({ asOf: hostile })",
+        call: (fn, hostile) => evaluateControlsGrants(fn, { ...controlEvalFixture("exempt"), asOf: hostile }, "not_applicable"),
+        control: (fn) => {
+          const f = controlEvalFixture("exempt");
+          return evaluateControlsGrants(fn, f, "not_applicable") === true
+            && evaluateControlsGrants(fn, { ...f, asOf: "2026-12-03T14:00:00.000Z" }, "not_applicable") === false;
+        },
+      },
+      {
+        pkg: "@getsimpledirect/vinci-evidence",
+        export: "assertControlAssessmentIntegrity",
+        label: "assertControlAssessmentIntegrity(hostile record)",
+        call: (fn, hostile) => controlGuardAccepts(fn, hostile),
+        control: (fn) => {
+          const valid = controlAssessmentRecordFixture();
+          const { digest: _d, ...body } = valid;
+          const tamperedBody = { ...body, results: [{ ...body.results[0], disposition: "partially_met" }] };
+          const tamperedResealed = { ...tamperedBody, digest: controlSha256(tamperedBody) };
+          return controlGuardAccepts(fn, valid) === true
+            && controlGuardAccepts(fn, { ...valid, version: 2 }) === false
+            && controlGuardAccepts(fn, tamperedResealed) === false;
+        },
+      },
+      {
+        pkg: "@getsimpledirect/vinci-evidence",
+        export: "assertControlTransitionApplyRequest",
+        label: "assertControlTransitionApplyRequest(hostile value)",
+        call: (fn, hostile) => controlGuardAccepts(fn, hostile),
+        control: (fn) =>
+          controlGuardAccepts(fn, { proposalId: "proposal-1", idempotencyKey: "idem-1" }) === true
+          && controlGuardAccepts(fn, { proposalId: "proposal-1", idempotencyKey: "idem-1", extra: true }) === false,
+      },
+      {
+        pkg: "@getsimpledirect/vinci-evidence",
+        export: "assertControlReassessmentReceipt",
+        label: "assertControlReassessmentReceipt(hostile record)",
+        call: (fn, hostile) => controlGuardAccepts(fn, hostile),
+        control: (fn) => {
+          const valid = controlReceiptFixture();
+          const { digest: _d, ...body } = valid;
+          const skippedBody = { ...body, assessmentVersion: 3 };
+          const skippedResealed = { ...skippedBody, digest: controlSha256(skippedBody) };
+          return controlGuardAccepts(fn, valid) === true
+            && controlGuardAccepts(fn, { ...valid, recordedAt: "2026-12-03T12:00:01.000Z" }) === false
+            && controlGuardAccepts(fn, skippedResealed) === false;
+        },
+      },
+    ];
+  })(),
   {
     pkg: "@getsimpledirect/vinci-model-classes",
     export: "matchEndpointToRole",
@@ -1441,6 +1716,19 @@ const REQUIRED_GUARDS = [
   "mayRequireDecision(budget, hostileSpend)",
   "statusIsSupportedBy('VERIFIED_PASS', results)",
   "statusIsSupportedBy(status, [supported])",
+  "assertControlWriter(hostile policy, organizationId, actor)",
+  "assertControlWriter(policy, hostile organizationId, actor)",
+  "assertControlWriter(policy, organizationId, hostile actor)",
+  "evaluateControls(hostile input)",
+  "evaluateControls({ policy: hostile })",
+  "evaluateControls({ request: hostile })",
+  "evaluateControls({ evidence: hostile })",
+  "evaluateControls(hostile scope.evidenceIds)",
+  "evaluateControls({ approvals: hostile })",
+  "evaluateControls({ asOf: hostile })",
+  "assertControlAssessmentIntegrity(hostile record)",
+  "assertControlTransitionApplyRequest(hostile value)",
+  "assertControlReassessmentReceipt(hostile record)",
   "matchEndpointToRole(hostile role, endpoint, now)",
   "matchEndpointToRole(role, hostile endpoint, now)",
   "attestedHarnessCapabilities(hostile attestation, now)",
@@ -1571,6 +1859,10 @@ const NOT_AUTHORITY_GUARDS = {
   "@getsimpledirect/vinci-run-events.emitVocabularyVector": "nullary encoder of vocabularyVector's output; the committed vector's bytes are pinned by vocabulary-vector.test.ts",
   "@getsimpledirect/vinci-evidence.blamesSubmittedWork": "enum membership over FAILURE_OWNERS",
   "@getsimpledirect/vinci-evidence.verdictAssessmentFor": "constructor; its output is validated",
+  "@getsimpledirect/vinci-evidence.ControlAssessmentError": "error class constructor; carries refusal code and HTTP status, grants nothing",
+  "@getsimpledirect/vinci-evidence.controlCanonical": "JSON canonicalizer over control records; encoder, not a decision",
+  "@getsimpledirect/vinci-evidence.controlDigest": "SHA-256 hex digest over controlCanonical; identity helper, grants nothing",
+  "@getsimpledirect/vinci-evidence.controlBindingDigest": "SHA-256 binding digest over a control exemption tuple; identity helper, grants nothing",
   "@getsimpledirect/vinci-receipts.receiptDigest": "encoder over an already-validated record",
   "@getsimpledirect/vinci-receipts.attentionPerVerifiedOutcome": "pure aggregation over already-validated receipts; not a permission",
   "@getsimpledirect/vinci-run-events.eventDigest": "encoder over an already-validated record",

@@ -63,3 +63,39 @@ export const VERDICT_ASSESSMENT_SCHEMA_META: SchemaMeta = {
   malformedData: "fail-closed",
   migration: "none",
 };
+
+export const CONTROL_ASSESSMENT_REQUEST_SCHEMA_META: SchemaMeta = {
+  id: "vinci.control-assessment-request",
+  version: 1,
+  compatibility: "frozen",
+  unknownFields: "reject",
+  malformedData: "fail-closed",
+  migration: "none",
+};
+
+export const CONTROL_ASSESSMENT_SCHEMA_META: SchemaMeta = {
+  id: "vinci.control-assessment",
+  version: 1,
+  compatibility: "frozen",
+  unknownFields: "reject",
+  malformedData: "fail-closed",
+  migration: "none",
+};
+
+export const CONTROL_TRANSITION_APPLY_REQUEST_SCHEMA_META: SchemaMeta = {
+  id: "vinci.control-transition-apply-request",
+  version: 1,
+  compatibility: "frozen",
+  unknownFields: "reject",
+  malformedData: "fail-closed",
+  migration: "none",
+};
+
+export const CONTROL_REASSESSMENT_RECEIPT_SCHEMA_META: SchemaMeta = {
+  id: "vinci.control-reassessment-receipt",
+  version: 1,
+  compatibility: "frozen",
+  unknownFields: "reject",
+  malformedData: "fail-closed",
+  migration: "none",
+};
