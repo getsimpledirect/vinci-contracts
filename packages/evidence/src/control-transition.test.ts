@@ -6,7 +6,6 @@ import {
   CONTROL_REASSESSMENT_RECEIPT_SCHEMA_META,
   CONTROL_TRANSITION_APPLY_REQUEST_SCHEMA_META,
   ControlAssessmentError,
-  controlCanonical,
   controlDigest,
   type ControlReassessmentReceipt,
 } from "./index.ts";
