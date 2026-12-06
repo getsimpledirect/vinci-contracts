@@ -51,6 +51,7 @@ describe("control transition apply request", () => {
     ["whitespace proposal ID", { ...request, proposalId: "   " }],
     ["empty idempotency key", { ...request, idempotencyKey: "" }],
     ["whitespace idempotency key", { ...request, idempotencyKey: "   " }],
+    ["wrong-type proposal ID", { ...request, proposalId: 27 }],
   ];
 
   it.each(invalid)("refuses %s", (_name, value) => {
@@ -85,5 +86,109 @@ describe("control reassessment receipt", () => {
       expect(meta.unknownFields).toBe("reject");
       expect(meta.malformedData).toBe("fail-closed");
     }
+  });
+
+  it("refuses missing and re-sealed wrong-type receipt fields", () => {
+    const valid = receipt();
+    expect(() => assertControlReassessmentReceipt(valid)).not.toThrow();
+    expectRefusal(() => assertControlReassessmentReceipt(null as unknown as ControlReassessmentReceipt), "TRANSITION_RECEIPT_INTEGRITY");
+    const invalidTime = reseal({ ...valid, recordedAt: 1 } as unknown as ControlReassessmentReceipt);
+    expectRefusal(() => assertControlReassessmentReceipt(invalidTime), "TRANSITION_RECEIPT_INTEGRITY");
+  });
+});
+
+describe("control transition guards decide on the caller's own data", () => {
+  it("refuses a request whose toJSON or getter would present a valid request", () => {
+    expect(() => assertControlTransitionApplyRequest({ ...request })).not.toThrow();
+    const spoof = { proposalId: 7, idempotencyKey: "k", toJSON: () => request };
+    expectRefusal(() => assertControlTransitionApplyRequest(spoof), "TRANSITION_INVALID_REQUEST");
+    const getter = { get proposalId() { return request.proposalId; }, idempotencyKey: request.idempotencyKey };
+    expectRefusal(() => assertControlTransitionApplyRequest(getter), "TRANSITION_INVALID_REQUEST");
+    expectRefusal(() => assertControlTransitionApplyRequest(new Proxy({ ...request }, {})), "TRANSITION_INVALID_REQUEST");
+  });
+
+  it("refuses a receipt whose toJSON presents a valid sealed receipt or body", () => {
+    const valid = receipt();
+    const { digest: _digest, ...body } = valid;
+    expect(() => assertControlReassessmentReceipt(valid)).not.toThrow();
+    for (const view of [valid, body]) {
+      const spoof = { ...valid, recordedAt: "2026-12-04T12:00:00.000Z", toJSON: () => view };
+      expectRefusal(() => assertControlReassessmentReceipt(spoof), "TRANSITION_RECEIPT_INTEGRITY");
+    }
+    const getter = { ...valid };
+    Object.defineProperty(getter, "recordedAt", { get: () => valid.recordedAt, enumerable: true });
+    expectRefusal(() => assertControlReassessmentReceipt(getter), "TRANSITION_RECEIPT_INTEGRITY");
+  });
+
+  it("refuses a re-sealed receipt whose nested approver is not inert data", () => {
+    const valid = receipt();
+    const getterApprover = { kind: valid.approver.kind, get id() { return valid.approver.id; } };
+    const approvers: unknown[] = [
+      { ...valid.approver, toJSON: "inert" },
+      getterApprover,
+      new Proxy({ ...valid.approver }, {}),
+      Object.assign(Object.create({ inherited: true }) as object, valid.approver),
+    ];
+    for (const approver of approvers) {
+      expectRefusal(() => assertControlReassessmentReceipt(reseal({ ...valid, approver } as ControlReassessmentReceipt)),
+        "TRANSITION_RECEIPT_INTEGRITY");
+    }
+  });
+});
+
+describe("control transition guards refuse with their own code, never a native error", () => {
+  function revoked(): object {
+    const { proxy, revoke } = Proxy.revocable({}, {});
+    revoke();
+    return proxy;
+  }
+
+  it("refuses a revoked proxy at the top level and nested", () => {
+    expectRefusal(() => assertControlTransitionApplyRequest(revoked()), "TRANSITION_INVALID_REQUEST");
+    expectRefusal(() => assertControlReassessmentReceipt(revoked() as ControlReassessmentReceipt), "TRANSITION_RECEIPT_INTEGRITY");
+    const valid = receipt();
+    expectRefusal(() => assertControlReassessmentReceipt({ ...valid, approver: revoked() } as ControlReassessmentReceipt),
+      "TRANSITION_RECEIPT_INTEGRITY");
+  });
+
+  it("refuses a re-sealed receipt carrying a sparse array", () => {
+    // The receipt's key set is closed, so this extra field is refused even when dense;
+    // the test pins that a sparse one is refused with the receipt's own code, not a native error.
+    const valid = receipt();
+    const sparse = new Array<string>(2);
+    sparse[1] = "note";
+    expectRefusal(() => assertControlReassessmentReceipt(reseal({ ...valid, notes: sparse } as ControlReassessmentReceipt)),
+      "TRANSITION_RECEIPT_INTEGRITY");
+  });
+
+  it("refuses a valid request that also carries an own toJSON", () => {
+    expectRefusal(() => assertControlTransitionApplyRequest({ ...request, toJSON() { return { ...request }; } }), "TRANSITION_INVALID_REQUEST");
+    expectRefusal(() => assertControlTransitionApplyRequest({ ...request, toJSON: "inert" }), "TRANSITION_INVALID_REQUEST");
+  });
+});
+
+describe("control transition guards walk shared data once", () => {
+  it("refuses a request carrying a 60-level shared DAG in linear work", () => {
+    let shared: Record<string, unknown> = {};
+    for (let i = 0; i < 60; i += 1) shared = { a: shared, b: shared };
+    const original = Reflect.ownKeys;
+    let calls = 0;
+    let failure: unknown;
+    const counting = (target: object) => {
+      calls += 1;
+      if (calls > 1000) throw new Error("walked more than 1000 objects");
+      return original(target);
+    };
+    Object.defineProperty(Reflect, "ownKeys", { value: counting, configurable: true, writable: true });
+    try {
+      assertControlTransitionApplyRequest({ ...request, extra: shared });
+    } catch (error) {
+      failure = error;
+    } finally {
+      Object.defineProperty(Reflect, "ownKeys", { value: original, configurable: true, writable: true });
+    }
+    expect(calls).toBeLessThan(1000);
+    expect(failure).toBeInstanceOf(ControlAssessmentError);
+    expect(failure instanceof ControlAssessmentError && failure.code).toBe("TRANSITION_INVALID_REQUEST");
   });
 });

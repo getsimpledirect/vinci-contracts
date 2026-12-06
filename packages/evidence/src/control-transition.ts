@@ -1,5 +1,6 @@
-import { isCanonicalTimestamp, isDigest, isNonBlankText, toPlainRecord } from "@getsimpledirect/vinci-contracts";
+import { isCanonicalTimestamp, isDigest, isNonBlankText } from "@getsimpledirect/vinci-contracts";
 import { controlDigest, ControlAssessmentError, type ControlActor } from "./control-assessment.ts";
+import { isPlainDataTree } from "./control-plain.ts";
 
 export interface ControlTransitionApplyRequest {
   proposalId: string;
@@ -48,11 +49,12 @@ const isPlainObject = (value: unknown): value is Record<string, unknown> =>
   value !== null && typeof value === "object" && !Array.isArray(value);
 
 export function assertControlTransitionApplyRequest(value: unknown): asserts value is ControlTransitionApplyRequest {
-  const plain = toPlainRecord(value);
-  if (!plain.ok) {
+  // Decide on the caller's own object once it is proven inert, never on a copy. The
+  // inertness check runs first: it is the only one safe on a revoked Proxy.
+  if (!isPlainDataTree(value) || !isPlainObject(value)) {
     throw new ControlAssessmentError("TRANSITION_INVALID_REQUEST", "Expected transition request");
   }
-  const record = plain.value;
+  const record = value;
   const keys = Object.keys(record);
   const { proposalId, idempotencyKey } = record;
   if (keys.length !== 2 || !Object.hasOwn(record, "proposalId") || !Object.hasOwn(record, "idempotencyKey")
@@ -62,11 +64,10 @@ export function assertControlTransitionApplyRequest(value: unknown): asserts val
 }
 
 export function assertControlReassessmentReceipt(record: ControlReassessmentReceipt): void {
-  const plain = toPlainRecord(record);
-  if (!plain.ok) {
+  if (!isPlainDataTree(record) || !isPlainObject(record)) {
     throw new ControlAssessmentError("TRANSITION_RECEIPT_INTEGRITY", "Invalid native reassessment receipt");
   }
-  const r = plain.value;
+  const r: Record<string, unknown> = record;
   const keys = Object.keys(r);
   if (keys.length !== RECEIPT_KEYS.length || !RECEIPT_KEYS.every((k) => Object.hasOwn(r, k))) {
     throw new ControlAssessmentError("TRANSITION_RECEIPT_INTEGRITY", "Invalid native reassessment receipt");

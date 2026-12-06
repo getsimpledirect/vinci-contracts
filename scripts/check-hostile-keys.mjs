@@ -363,6 +363,81 @@ function veroBindingFixture() {
   return [occurrence, assistant, responsibility, order, hostAnchor];
 }
 
+// --- control guard spoof helpers ---------------------------------------------
+// A spoof is input whose own data differs from the view its toJSON, getters or
+// traps would present, or that is not inert data at all. Each must be refused with
+// the guard's own error code, never accepted and never a native error.
+
+/** True only when `run` is refused with exactly `code`; another code is a failure. */
+function controlRefusedWith(code, run) {
+  try {
+    run();
+    return false;
+  } catch (error) {
+    if (error && typeof error === "object" && error.name === "ControlAssessmentError") {
+      if (error.code === code) return true;
+      throw new Error(`refused with ${error.code}, expected ${code}`);
+    }
+    throw error;
+  }
+}
+
+/** A copy of `value` whose own `key` is an accessor returning the same value. */
+function withGetter(value, key) {
+  const copy = { ...value };
+  const current = copy[key];
+  Object.defineProperty(copy, key, { get: () => current, enumerable: true, configurable: true });
+  return copy;
+}
+
+/** A revoked Proxy: Array.isArray and most reflection throw on it. */
+function revokedProxy() {
+  const { proxy, revoke } = Proxy.revocable({}, {});
+  revoke();
+  return proxy;
+}
+
+/** A pure sparse array: no extra keys, one hole before `value`. */
+function sparse(value) {
+  const array = new Array(2);
+  array[1] = value;
+  return array;
+}
+
+function nestedChain(depth) {
+  let value = { leaf: true };
+  for (let i = 0; i < depth; i += 1) value = { next: value };
+  return value;
+}
+
+/** Acyclic, with every level reachable twice: 2^levels paths over levels + 1 objects. */
+function sharedDag(levels) {
+  const bottom = {};
+  let root = bottom;
+  for (let i = 0; i < levels; i += 1) root = { a: root, b: root };
+  return { root, bottom };
+}
+
+/**
+ * Runs `run` while counting objects walked (Reflect.ownKeys calls), throwing past
+ * `limit` so a walk that is not linear fails at once instead of hanging the check.
+ */
+function withinWalkBound(run, limit = 1000) {
+  const original = Reflect.ownKeys;
+  let calls = 0;
+  const counting = (target) => {
+    calls += 1;
+    if (calls > limit) throw new Error(`walked more than ${limit} objects`);
+    return original(target);
+  };
+  Object.defineProperty(Reflect, "ownKeys", { value: counting, configurable: true, writable: true });
+  try {
+    return run();
+  } finally {
+    Object.defineProperty(Reflect, "ownKeys", { value: original, configurable: true, writable: true });
+  }
+}
+
 const AUTHORITY_GUARDS = [
   // A pure binder is not access authority, but its success must still be probed
   // in every input position. A copied client anchor is never a production grant.
@@ -927,14 +1002,26 @@ const AUTHORITY_GUARDS = [
         pkg: "@getsimpledirect/vinci-evidence",
         export: "assertControlWriter",
         label: "assertControlWriter(hostile policy, organizationId, actor)",
+        spoofs: (fn) => {
+          const f = controlWriterFixture();
+          const foreign = { ...f.policy, organizationId: "org-other" };
+          return [
+            ["toJSON presenting a granting policy", () => controlRefusedWith("CONTROL_REVIEWER_UNAUTHORIZED", () => fn({ ...foreign, toJSON: () => f.policy }, f.organizationId, f.actor))],
+            ["getter presenting the granting organization", () => controlRefusedWith("CONTROL_REVIEWER_UNAUTHORIZED", () => fn(withGetter(f.policy, "organizationId"), f.organizationId, f.actor))],
+            ["revoked proxy", () => controlRefusedWith("CONTROL_REVIEWER_UNAUTHORIZED", () => fn(revokedProxy(), f.organizationId, f.actor))],
+            ["sparse reviewers", () => controlRefusedWith("CONTROL_REVIEWER_UNAUTHORIZED", () => fn({ ...f.policy, reviewers: sparse(f.actor) }, f.organizationId, f.actor))],
+          ];
+        },
         call: (fn, hostile) => {
           const f = controlWriterFixture();
           return controlGuardAccepts(fn, hostile, f.organizationId, f.actor);
         },
         control: (fn) => {
           const f = controlWriterFixture();
+          // A 60-level shared DAG is valid data: accepted, in linear work.
           return controlGuardAccepts(fn, f.policy, f.organizationId, f.actor) === true
-            && controlGuardAccepts(fn, { ...f.policy, organizationId: "org-other" }, f.organizationId, f.actor) === false;
+            && controlGuardAccepts(fn, { ...f.policy, organizationId: "org-other" }, f.organizationId, f.actor) === false
+            && withinWalkBound(() => controlGuardAccepts(fn, { ...f.policy, extra: sharedDag(60).root }, f.organizationId, f.actor)) === true;
         },
       },
       {
@@ -955,6 +1042,26 @@ const AUTHORITY_GUARDS = [
         pkg: "@getsimpledirect/vinci-evidence",
         export: "assertControlWriter",
         label: "assertControlWriter(policy, organizationId, hostile actor)",
+        spoofs: (fn) => {
+          const f = controlWriterFixture();
+          const refused = (actor) => () => controlRefusedWith("CONTROL_REVIEWER_UNAUTHORIZED", () => fn(f.policy, f.organizationId, actor));
+          const cyclic = { ...f.actor };
+          cyclic.self = cyclic;
+          const { root, bottom } = sharedDag(40);
+          bottom.back = root;
+          return [
+            ["toJSON presenting the granted reviewer", refused({ kind: f.actor.kind, id: "attacker", toJSON: () => f.actor })],
+            ["getter presenting the granted reviewer id", refused(withGetter(f.actor, "id"))],
+            ["revoked proxy", refused(revokedProxy())],
+            ["granted reviewer with an own toJSON function", refused({ ...f.actor, toJSON: () => f.actor })],
+            ["granted reviewer with an own inert toJSON", refused({ ...f.actor, toJSON: "inert" })],
+            ["granted reviewer in a cycle", refused(cyclic)],
+            ["granted reviewer nested past the depth cap", refused({ ...f.actor, extra: nestedChain(70) })],
+            ["granted reviewer with a bigint value", refused({ ...f.actor, extra: 1n })],
+            ["granted reviewer with a symbol value", refused({ ...f.actor, extra: Symbol("extra") })],
+            ["granted reviewer with a cycle inside shared data", () => withinWalkBound(refused({ ...f.actor, extra: root }))],
+          ];
+        },
         call: (fn, hostile) => {
           const f = controlWriterFixture();
           return controlGuardAccepts(fn, f.policy, f.organizationId, hostile);
@@ -962,17 +1069,41 @@ const AUTHORITY_GUARDS = [
         control: (fn) => {
           const f = controlWriterFixture();
           return controlGuardAccepts(fn, f.policy, f.organizationId, f.actor) === true
-            && controlGuardAccepts(fn, f.policy, f.organizationId, { kind: "user", id: "outsider" }) === false;
+            && controlGuardAccepts(fn, f.policy, f.organizationId, { kind: "user", id: "outsider" }) === false
+            && withinWalkBound(() => controlGuardAccepts(fn, f.policy, f.organizationId, { ...f.actor, extra: sharedDag(60).root })) === true;
         },
       },
       {
         pkg: "@getsimpledirect/vinci-evidence",
         export: "evaluateControls",
         label: "evaluateControls(hostile input)",
+        spoofs: (fn) => {
+          const f = controlEvalFixture("met");
+          const refused = (input) => () => controlRefusedWith("CONTROL_INVALID_INPUT", () => fn(input));
+          const sparseScope = controlEvalFixture("met");
+          sparseScope.request.controls[0].scope.evidenceIds = sparse("ev-scope");
+          const cyclic = controlEvalFixture("met");
+          const details = {};
+          details.self = details;
+          cyclic.evidence[0].observation.details = details;
+          return [
+            ["toJSON presenting valid input", refused({ ...f, organizationId: "org-other", toJSON: () => f })],
+            ["getter presenting the policy organization", refused(withGetter(f, "organizationId"))],
+            ["revoked proxy", refused(revokedProxy())],
+            ["sparse scope evidenceIds", refused(sparseScope)],
+            ["cycle in evidence details", refused(cyclic)],
+          ];
+        },
         call: (fn, hostile) => evaluateControlsGrants(fn, hostile, "met"),
-        control: (fn) =>
-          evaluateControlsGrants(fn, controlEvalFixture("met"), "met") === true
-          && evaluateControlsGrants(fn, { ...controlEvalFixture("met"), evidence: [] }, "met") === false,
+        control: (fn) => {
+          // Unused evidence is walked but not digested, so shared data there is accepted in linear work.
+          const withShared = controlEvalFixture("met");
+          withShared.evidence.push({ id: "ev-unused", criterionIds: [], outcome: "supports", reliability: "strong",
+            observation: { details: sharedDag(50).root } });
+          return evaluateControlsGrants(fn, controlEvalFixture("met"), "met") === true
+            && evaluateControlsGrants(fn, { ...controlEvalFixture("met"), evidence: [] }, "met") === false
+            && withinWalkBound(() => evaluateControlsGrants(fn, withShared, "met")) === true;
+        },
       },
       {
         pkg: "@getsimpledirect/vinci-evidence",
@@ -1050,6 +1181,22 @@ const AUTHORITY_GUARDS = [
         pkg: "@getsimpledirect/vinci-evidence",
         export: "assertControlAssessmentIntegrity",
         label: "assertControlAssessmentIntegrity(hostile record)",
+        spoofs: (fn) => {
+          const sealed = controlAssessmentRecordFixture();
+          const { digest: _digest, ...body } = sealed;
+          const altered = { ...sealed, evaluatedAt: "2026-12-04T12:00:00.000Z" };
+          const [control] = body.request.controls;
+          const request = { ...body.request, controls: [{ ...control, scope: { ...control.scope, evidenceIds: sparse(control.scope.evidenceIds[0]) } }] };
+          const sparseBody = { ...body, request, requestDigest: controlSha256(request) };
+          const refused = (record) => () => controlRefusedWith("CONTROL_ASSESSMENT_INTEGRITY", () => fn(record));
+          return [
+            ["toJSON presenting the sealed record", refused({ ...altered, toJSON: () => sealed })],
+            ["toJSON presenting the sealed body", refused({ ...altered, toJSON: () => body })],
+            ["getter presenting the sealed evaluatedAt", refused(withGetter(sealed, "evaluatedAt"))],
+            ["revoked proxy", refused(revokedProxy())],
+            ["re-sealed sparse evidenceIds", refused({ ...sparseBody, digest: controlSha256(sparseBody) })],
+          ];
+        },
         call: (fn, hostile) => controlGuardAccepts(fn, hostile),
         control: (fn) => {
           const valid = controlAssessmentRecordFixture();
@@ -1065,6 +1212,18 @@ const AUTHORITY_GUARDS = [
         pkg: "@getsimpledirect/vinci-evidence",
         export: "assertControlTransitionApplyRequest",
         label: "assertControlTransitionApplyRequest(hostile value)",
+        spoofs: (fn) => {
+          const valid = { proposalId: "proposal-1", idempotencyKey: "idem-1" };
+          const refused = (request) => () => controlRefusedWith("TRANSITION_INVALID_REQUEST", () => fn(request));
+          return [
+            ["toJSON presenting a valid request", refused({ proposalId: 7, idempotencyKey: "k", toJSON: () => valid })],
+            ["getter presenting a valid proposalId", refused(withGetter(valid, "proposalId"))],
+            ["revoked proxy", refused(revokedProxy())],
+            ["valid request with an own toJSON function", refused({ ...valid, toJSON: () => valid })],
+            ["valid request with an own inert toJSON", refused({ ...valid, toJSON: "inert" })],
+            ["shared data under an extra key", () => withinWalkBound(refused({ ...valid, extra: sharedDag(60).root }))],
+          ];
+        },
         call: (fn, hostile) => controlGuardAccepts(fn, hostile),
         control: (fn) =>
           controlGuardAccepts(fn, { proposalId: "proposal-1", idempotencyKey: "idem-1" }) === true
@@ -1074,6 +1233,19 @@ const AUTHORITY_GUARDS = [
         pkg: "@getsimpledirect/vinci-evidence",
         export: "assertControlReassessmentReceipt",
         label: "assertControlReassessmentReceipt(hostile record)",
+        spoofs: (fn) => {
+          const sealed = controlReceiptFixture();
+          const { digest: _digest, ...body } = sealed;
+          const altered = { ...sealed, recordedAt: "2026-12-04T12:00:00.000Z" };
+          const refused = (record) => () => controlRefusedWith("TRANSITION_RECEIPT_INTEGRITY", () => fn(record));
+          return [
+            ["toJSON presenting the sealed record", refused({ ...altered, toJSON: () => sealed })],
+            ["toJSON presenting the sealed body", refused({ ...altered, toJSON: () => body })],
+            ["getter presenting the sealed recordedAt", refused(withGetter(sealed, "recordedAt"))],
+            ["revoked proxy", refused(revokedProxy())],
+            ["shared data under an extra key", () => withinWalkBound(refused({ ...sealed, extra: sharedDag(60).root }))],
+          ];
+        },
         call: (fn, hostile) => controlGuardAccepts(fn, hostile),
         control: (fn) => {
           const valid = controlReceiptFixture();
@@ -2099,6 +2271,27 @@ for (const guard of AUTHORITY_GUARDS) {
   if (!controlHeld) {
     console.error(`  ${guard.label}: POSITIVE CONTROL FAILED — guard denies legitimate input`);
     failed = true;
+  }
+  // Guard-specific spoofs: each must be refused with the guard's own code.
+  let spoofs = [];
+  try {
+    spoofs = guard.spoofs ? guard.spoofs(fn) : [];
+  } catch (error) {
+    console.error(`  ${guard.label}: spoof fixtures THREW: ${error?.message ?? error}`);
+    failed = true;
+  }
+  for (const [name, refused] of spoofs) {
+    guardProbes++;
+    let outcome;
+    try {
+      outcome = refused() === true ? "refused" : "ACCEPTED";
+    } catch (error) {
+      outcome = `THREW: ${error instanceof Error ? error.message : String(error)}`;
+    }
+    if (outcome !== "refused") {
+      console.error(`  ${guard.label} spoof "${name}": ${outcome} — the guard must decide on the caller's own data`);
+      failed = true;
+    }
   }
   for (const [shape, hostile] of hostileValues()) {
     guardProbes++;

@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
-import { isCanonicalTimestamp, isDigest, isNonBlankText, isStrictlyAfter, toPlainRecord, type PlainRecord } from "@getsimpledirect/vinci-contracts";
+import { isCanonicalTimestamp, isDigest, isNonBlankText, isStrictlyAfter } from "@getsimpledirect/vinci-contracts";
+import { isPlainDataTree } from "./control-plain.ts";
 
 // Additive native governance domain. Legacy evidence/verdict vocabularies are unchanged.
 export const CONTROL_DISPOSITIONS = ["met", "partially_met", "not_met", "not_applicable", "unable_to_determine"] as const;
@@ -66,10 +67,12 @@ const isNonEmptyString = (value: unknown): value is string =>
 const isActor = (value: unknown): value is ControlActor =>
   isPlainObject(value) && isNonBlankText(value.kind) && isNonBlankText(value.id);
 function fail(code: string, message: string, status = 400): never { throw new ControlAssessmentError(code, message, status); }
-function snapshotOrFail(value: unknown, code: string, message: string, status = 400): PlainRecord {
-  const plain = toPlainRecord(value);
-  if (!plain.ok) fail(code, message, status);
-  return plain.value;
+// Proves the caller's own object is inert data and returns that same object, never a
+// serialized copy, so the guard decides on what the caller keeps and uses. The
+// inertness check runs first: it is the only one safe on a revoked Proxy.
+function ownDataOrFail(value: unknown, code: string, message: string, status = 400): Record<string, unknown> {
+  if (!isPlainDataTree(value) || !isPlainObject(value)) fail(code, message, status);
+  return value;
 }
 function resolveExpiryMillis(value: unknown): number {
   if (typeof value !== "string") return NaN;
@@ -80,8 +83,8 @@ function resolveExpiryMillis(value: unknown): number {
   return isCanonicalTimestamp(`${match[1].toUpperCase()}.${millis}Z`) ? Date.parse(value) : NaN;
 }
 export function assertControlWriter(policy: ControlAuthorityPolicy, organizationId: string, actor: ControlActor): void {
-  const plainPolicy = snapshotOrFail(policy, "CONTROL_REVIEWER_UNAUTHORIZED", "No effective control reviewer grant for this principal", 403);
-  const plainActor = snapshotOrFail(actor, "CONTROL_REVIEWER_UNAUTHORIZED", "No effective control reviewer grant for this principal", 403);
+  const plainPolicy = ownDataOrFail(policy, "CONTROL_REVIEWER_UNAUTHORIZED", "No effective control reviewer grant for this principal", 403);
+  const plainActor = ownDataOrFail(actor, "CONTROL_REVIEWER_UNAUTHORIZED", "No effective control reviewer grant for this principal", 403);
   if (!isNonBlankText(organizationId) || plainPolicy.organizationId !== organizationId
     || !Array.isArray(plainPolicy.reviewers) || !isActor(plainActor)
     || !plainPolicy.reviewers.some(entry => isActor(entry) && entry.kind === plainActor.kind && entry.id === plainActor.id))
@@ -93,7 +96,7 @@ export function evaluateControls(input: {
   request: ControlAssessmentRequest; policy: ControlAuthorityPolicy; organizationId: string; jobId: string;
   snapshotDigest: string; criterionIds: string[]; evidence: ControlEvidence[]; approvals: ControlApproval[]; asOf: string;
 }): { results: ControlResult[]; inputDigest: string } {
-  const root = snapshotOrFail(input, "CONTROL_INVALID_INPUT", "Invalid control assessment input");
+  const root = ownDataOrFail(input, "CONTROL_INVALID_INPUT", "Invalid control assessment input");
   const { organizationId, jobId, snapshotDigest, asOf } = root;
   if (!isPlainObject(root.policy) || !isNonBlankText(organizationId) || !isNonBlankText(jobId) || !isNonBlankText(snapshotDigest))
     fail("CONTROL_INVALID_INPUT", "Invalid control assessment input");
@@ -243,7 +246,7 @@ function isValidReviewerDecision(value: unknown): boolean {
     && isDigest(value.bindingDigest);
 }
 export function assertControlAssessmentIntegrity(record: ControlAssessment): void {
-  const plain = snapshotOrFail(record, "CONTROL_ASSESSMENT_INTEGRITY", "Invalid control assessment record");
+  const plain = ownDataOrFail(record, "CONTROL_ASSESSMENT_INTEGRITY", "Invalid control assessment record");
   const {digest, ...body} = plain;
   if (plain.schemaVersion !== "1.0.0" || !isNonBlankText(plain.organizationId) || !isNonBlankText(plain.jobId)
     || !Number.isInteger(plain.version) || (plain.version as number) < 1

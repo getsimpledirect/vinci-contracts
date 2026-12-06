@@ -9,12 +9,14 @@ import {
   controlBindingDigest,
   controlDigest,
   evaluateControls,
+  type ControlActor,
   type ControlApproval,
   type ControlAssessment,
   type ControlEvidence,
   type ControlInput,
   type ControlRuleset,
 } from "./index.ts";
+import { MAX_DEPTH } from "./control-plain.ts";
 
 const asOf = "2026-12-03T12:00:00.000Z";
 const resolvedAt = "2026-12-03T11:00:00.000Z";
@@ -87,6 +89,12 @@ function fixture() {
   }
 
   return { controls, input, approval, requestedAction, requestedScope, resolutionScope, observation, setRequiredChecks };
+}
+
+// Narrows a fixture value without a non-null assertion; a missing value is a broken fixture.
+function defined<T>(value: T | undefined, what: string): T {
+  if (value === undefined) throw new Error(`fixture: missing ${what}`);
+  return value;
 }
 
 function expectRefusal(run: () => unknown, code: string) {
@@ -272,6 +280,25 @@ describe("native control assessment", () => {
     s.controls.met.scope.evidenceIds = new Array(1) as unknown as string[];
     expectRefusal(() => evaluateControls(s.input), "CONTROL_INVALID_INPUT");
   });
+
+  it("uses a domain refusal for missing or malformed writer data", () => {
+    const { input } = fixture();
+    const reviewer = defined(input.policy.reviewers[0], "policy reviewer");
+    const plainReviewer = Object.assign(Object.create(null) as object, reviewer);
+    expect(() => assertControlWriter(input.policy, input.organizationId, plainReviewer)).not.toThrow();
+    expectRefusal(() => assertControlWriter(input.policy, input.organizationId,
+      null as unknown as typeof reviewer), "CONTROL_REVIEWER_UNAUTHORIZED");
+    expectRefusal(() => assertControlWriter({ ...input.policy, reviewers: null } as unknown as typeof input.policy,
+      input.organizationId, reviewer), "CONTROL_REVIEWER_UNAUTHORIZED");
+  });
+
+  it("rejects absent and wrong-type assessment inputs with the domain error", () => {
+    const { input } = fixture();
+    expect(evaluateControls(input).results[0]?.disposition).toBe("met");
+    expectRefusal(() => evaluateControls(null as unknown as typeof input), "CONTROL_INVALID_INPUT");
+    const wrongEvidence = { ...input, evidence: null } as unknown as typeof input;
+    expectRefusal(() => evaluateControls(wrongEvidence), "CONTROL_INVALID_INPUT");
+  });
 });
 
 describe("control assessment integrity", () => {
@@ -316,5 +343,306 @@ describe("control assessment integrity", () => {
       expect(meta.unknownFields).toBe("reject");
       expect(meta.malformedData).toBe("fail-closed");
     }
+  });
+
+  it("refuses missing and re-sealed wrong-type assessment fields", () => {
+    const record = assess();
+    expect(() => assertControlAssessmentIntegrity(record)).not.toThrow();
+    expectRefusal(() => assertControlAssessmentIntegrity(null as unknown as ControlAssessment), "CONTROL_ASSESSMENT_INTEGRITY");
+    const nonNumericVersion = reseal({ ...record, version: "1" } as unknown as ControlAssessment);
+    expectRefusal(() => assertControlAssessmentIntegrity(nonNumericVersion), "CONTROL_ASSESSMENT_INTEGRITY");
+  });
+});
+
+// A guard must decide on the caller's own object. An own toJSON, a getter or a Proxy
+// would let the input choose a different view from the one the caller keeps and uses.
+function hostileShapes(make: () => Record<string, unknown>): Array<[string, unknown]> {
+  const withToJSON = make();
+  withToJSON.toJSON = "inert";
+  const withGetter = make();
+  const firstKey = defined(Object.keys(withGetter)[0], "first fixture key");
+  const firstValue = withGetter[firstKey];
+  Object.defineProperty(withGetter, firstKey, { get: () => firstValue, enumerable: true });
+  const withSymbol = make();
+  (withSymbol as Record<symbol, unknown>)[Symbol("extra")] = true;
+  const hidden = make();
+  Object.defineProperty(hidden, "hidden", { value: true, enumerable: false });
+  class Shaped {}
+  return [
+    ["an own toJSON data property", withToJSON],
+    ["an own accessor", withGetter],
+    ["a proxy", new Proxy(make(), {})],
+    ["a class prototype", Object.assign(new Shaped(), make())],
+    ["a symbol key", withSymbol],
+    ["a non-enumerable key", hidden],
+    ["a function value", { ...make(), extra: () => true }],
+  ];
+}
+
+describe("control guards decide on the caller's own data", () => {
+  it("refuses a writer whose toJSON or getter would present the granted reviewer", () => {
+    const { input } = fixture();
+    const granted = defined(input.policy.reviewers[0], "policy reviewer");
+    const spoof = { kind: granted.kind, id: "attacker", toJSON: () => granted };
+    expectRefusal(() => assertControlWriter(input.policy, input.organizationId, spoof), "CONTROL_REVIEWER_UNAUTHORIZED");
+    const getter = { kind: granted.kind, get id() { return granted.id; } };
+    expectRefusal(() => assertControlWriter(input.policy, input.organizationId, getter), "CONTROL_REVIEWER_UNAUTHORIZED");
+    expect(() => assertControlWriter(input.policy, input.organizationId, { ...granted })).not.toThrow();
+  });
+
+  it.each(hostileShapes(() => ({ kind: "user", id: "reviewer-synthetic" })))("refuses a writer actor with %s", (_name, actor) => {
+    const { input } = fixture();
+    expectRefusal(() => assertControlWriter(input.policy, input.organizationId, actor as ControlActor), "CONTROL_REVIEWER_UNAUTHORIZED");
+  });
+
+  it.each(hostileShapes(() => ({ kind: "user", id: "reviewer-synthetic" })))("refuses a nested policy reviewer with %s", (_name, reviewer) => {
+    const { input } = fixture();
+    const policy = { ...input.policy, reviewers: [reviewer as ControlActor] };
+    expectRefusal(() => assertControlWriter(policy, input.organizationId, { kind: "user", id: "reviewer-synthetic" }), "CONTROL_REVIEWER_UNAUTHORIZED");
+  });
+
+  it("refuses an assessment input whose toJSON or getter would present valid input", () => {
+    const { input } = fixture();
+    expect(evaluateControls(input).results).toHaveLength(5);
+    const spoof = { ...input, organizationId: "org-other", toJSON: () => input };
+    expectRefusal(() => evaluateControls(spoof), "CONTROL_INVALID_INPUT");
+    const getter = { ...input };
+    Object.defineProperty(getter, "organizationId", { get: () => input.organizationId, enumerable: true });
+    expectRefusal(() => evaluateControls(getter), "CONTROL_INVALID_INPUT");
+  });
+
+  it.each(hostileShapes(() => ({ systemId: "system-synthetic" })))("refuses assessment evidence details with %s", (_name, details) => {
+    const s = fixture();
+    s.observation("met-scope").observation.details = details;
+    expectRefusal(() => evaluateControls(s.input), "CONTROL_INVALID_INPUT");
+  });
+
+  it("refuses an array carrying more than its elements", () => {
+    const s = fixture();
+    const evidenceIds = [...s.controls.met.scope.evidenceIds];
+    Object.assign(evidenceIds, { every: () => true });
+    s.controls.met.scope.evidenceIds = evidenceIds;
+    expectRefusal(() => evaluateControls(s.input), "CONTROL_INVALID_INPUT");
+    // A hole plus an extra key keeps the key count equal to length; the index-key check alone refuses it.
+    const { input } = fixture();
+    const reviewers = Object.assign(new Array<ControlActor>(2), { extra: "x" });
+    reviewers[0] = defined(input.policy.reviewers[0], "policy reviewer");
+    expectRefusal(() => assertControlWriter({ ...input.policy, reviewers }, input.organizationId, reviewers[0]),
+      "CONTROL_REVIEWER_UNAUTHORIZED");
+  });
+
+  it("refuses an assessment record whose toJSON presents a valid sealed record or body", () => {
+    const record = assess();
+    const { digest: _digest, ...body } = record;
+    expect(() => assertControlAssessmentIntegrity(record)).not.toThrow();
+    for (const view of [record, body]) {
+      const spoof = { ...record, evaluatedAt: "2026-12-04T12:00:00.000Z", toJSON: () => view };
+      expectRefusal(() => assertControlAssessmentIntegrity(spoof), "CONTROL_ASSESSMENT_INTEGRITY");
+    }
+    const getter = { ...record };
+    Object.defineProperty(getter, "evaluatedAt", { get: () => record.evaluatedAt, enumerable: true });
+    expectRefusal(() => assertControlAssessmentIntegrity(getter), "CONTROL_ASSESSMENT_INTEGRITY");
+  });
+
+  it.each(hostileShapes(() => ({ kind: "applicable", reason: "Rule applies to evaluated workflow" })))("refuses a nested assessment result with %s", (_name, applicability) => {
+    const record = assess();
+    const results = record.results.map((result, index) => index === 0 ? { ...result, applicability } : result);
+    // Re-sealed, so a stale digest cannot be what refuses it.
+    expectRefusal(() => assertControlAssessmentIntegrity(reseal({ ...record, results } as ControlAssessment)), "CONTROL_ASSESSMENT_INTEGRITY");
+  });
+
+  it("accepts optional fields given as explicit undefined, with the same results", () => {
+    const baseline = evaluateControls(fixture().input);
+    const s = fixture();
+    const loose = s.controls.met as unknown as Record<string, unknown>;
+    loose.applicabilityReason = undefined;
+    loose.reviewerApprovalId = undefined;
+    (s.observation("met-scope") as unknown as Record<string, unknown>).supersedesEvidenceId = undefined;
+    (s.resolutionScope as Record<string, unknown>).unused = undefined;
+    const result = evaluateControls(s.input);
+    expect(result.inputDigest).toBe(baseline.inputDigest);
+    expect(result.results).toEqual(baseline.results);
+    const record = assess(s.input);
+    expect(() => assertControlAssessmentIntegrity(record)).not.toThrow();
+    const results = record.results.map(item => item.disposition === "met"
+      ? { ...item, applicability: { ...item.applicability, reviewerDecision: undefined } } : item);
+    expect(() => assertControlAssessmentIntegrity({ ...record, results } as unknown as ControlAssessment)).not.toThrow();
+  });
+});
+
+function revoked(): object {
+  const { proxy, revoke } = Proxy.revocable({}, {});
+  revoke();
+  return proxy;
+}
+
+function nested(depth: number): Record<string, unknown> {
+  let value: Record<string, unknown> = { leaf: true };
+  for (let i = 0; i < depth; i += 1) value = { next: value };
+  return value;
+}
+
+describe("control guards refuse with their own code, never a native error", () => {
+  it("refuses a revoked proxy at the top level of each assessment guard", () => {
+    const { input } = fixture();
+    const actor = defined(input.policy.reviewers[0], "policy reviewer");
+    expectRefusal(() => assertControlWriter(input.policy, input.organizationId, revoked() as ControlActor), "CONTROL_REVIEWER_UNAUTHORIZED");
+    expectRefusal(() => assertControlWriter(revoked() as typeof input.policy, input.organizationId, actor), "CONTROL_REVIEWER_UNAUTHORIZED");
+    expectRefusal(() => evaluateControls(revoked() as typeof input), "CONTROL_INVALID_INPUT");
+    expectRefusal(() => assertControlAssessmentIntegrity(revoked() as ControlAssessment), "CONTROL_ASSESSMENT_INTEGRITY");
+    const record = assess();
+    const results = record.results.map((result, index) => index === 0 ? { ...result, applicability: revoked() } : result);
+    expectRefusal(() => assertControlAssessmentIntegrity({ ...record, results } as unknown as ControlAssessment), "CONTROL_ASSESSMENT_INTEGRITY");
+  });
+
+  it("refuses a sparse array on each path a guard reads", () => {
+    const { input } = fixture();
+    const actor = defined(input.policy.reviewers[0], "policy reviewer");
+    const reviewers = new Array<ControlActor>(2);
+    reviewers[1] = actor;
+    expectRefusal(() => assertControlWriter({ ...input.policy, reviewers }, input.organizationId, actor), "CONTROL_REVIEWER_UNAUTHORIZED");
+
+    const s = fixture();
+    const evidenceIds = new Array<string>(2);
+    evidenceIds[1] = defined(s.controls.met.scope.evidenceIds[0], "scope evidence id");
+    s.controls.met.scope.evidenceIds = evidenceIds;
+    expectRefusal(() => evaluateControls(s.input), "CONTROL_INVALID_INPUT");
+
+    const record = assess();
+    const [head, ...rest] = record.request.controls;
+    const first = defined(head, "first control");
+    const sparseIds = new Array<string>(2);
+    sparseIds[1] = defined(first.scope.evidenceIds[0], "scope evidence id");
+    const request = { ...record.request, controls: [{ ...first, scope: { ...first.scope, evidenceIds: sparseIds } }, ...rest] };
+    expectRefusal(() => assertControlAssessmentIntegrity(reseal({ ...record, request, requestDigest: controlDigest(request) })),
+      "CONTROL_ASSESSMENT_INTEGRITY");
+  });
+
+  it("refuses cycles, deep nesting, bigint and symbol values with the guard's code", () => {
+    const { input } = fixture();
+    const granted = defined(input.policy.reviewers[0], "policy reviewer");
+    const linear: Record<string, unknown> = { ...granted };
+    linear.self = linear;
+    const branching: Record<string, unknown> = { ...granted };
+    for (const key of ["a", "b", "c", "d"]) branching[key] = branching;
+    const values: Array<[string, unknown]> = [
+      ["a cycle", linear],
+      ["a branching cycle", branching],
+      ["nesting deeper than the cap", { ...granted, extra: nested(70) }],
+      ["a bigint value", { ...granted, extra: 1n }],
+      ["a symbol value", { ...granted, extra: Symbol("extra") }],
+    ];
+    for (const [, actor] of values) {
+      expectRefusal(() => assertControlWriter(input.policy, input.organizationId, actor as ControlActor), "CONTROL_REVIEWER_UNAUTHORIZED");
+    }
+    expect(() => assertControlWriter(input.policy, input.organizationId, { ...granted, extra: nested(60) } as ControlActor)).not.toThrow();
+    const s = fixture();
+    const details: Record<string, unknown> = {};
+    details.self = details;
+    s.observation("met-scope").observation.details = details;
+    expectRefusal(() => evaluateControls(s.input), "CONTROL_INVALID_INPUT");
+  });
+
+  it("refuses a valid writer actor that also carries an own toJSON", () => {
+    const { input } = fixture();
+    const granted = defined(input.policy.reviewers[0], "policy reviewer");
+    expect(() => assertControlWriter(input.policy, input.organizationId, { ...granted })).not.toThrow();
+    const withFunction = { ...granted, toJSON() { return { kind: granted.kind, id: granted.id }; } };
+    expectRefusal(() => assertControlWriter(input.policy, input.organizationId, withFunction), "CONTROL_REVIEWER_UNAUTHORIZED");
+    const withInert = { ...granted, toJSON: "inert" } as ControlActor;
+    expectRefusal(() => assertControlWriter(input.policy, input.organizationId, withInert), "CONTROL_REVIEWER_UNAUTHORIZED");
+  });
+});
+
+// Counts objects walked (Reflect.ownKeys calls) and throws past `limit`, so a walk
+// that is not linear fails quickly instead of hanging the run.
+function boundedWalk(run: () => unknown, limit: number): { calls: number; error: unknown } {
+  const original = Reflect.ownKeys;
+  let calls = 0;
+  let error: unknown;
+  const counting = (target: object) => {
+    calls += 1;
+    if (calls > limit) throw new Error(`walked more than ${limit} objects`);
+    return original(target);
+  };
+  Object.defineProperty(Reflect, "ownKeys", { value: counting, configurable: true, writable: true });
+  try {
+    run();
+  } catch (caught) {
+    error = caught;
+  } finally {
+    Object.defineProperty(Reflect, "ownKeys", { value: original, configurable: true, writable: true });
+  }
+  return { calls, error };
+}
+
+function expectRefusedWith(error: unknown, code: string) {
+  expect(error).toBeInstanceOf(ControlAssessmentError);
+  expect(error instanceof ControlAssessmentError && error.code).toBe(code);
+}
+
+// Acyclic, but every level is reachable twice: 2^levels paths over levels + 1 objects.
+function sharedDag(levels: number): { root: Record<string, unknown>; bottom: Record<string, unknown> } {
+  const bottom: Record<string, unknown> = {};
+  let root = bottom;
+  for (let i = 0; i < levels; i += 1) root = { a: root, b: root };
+  return { root, bottom };
+}
+
+describe("control guards walk shared data once", () => {
+  it("accepts a 60-level shared DAG in a writer actor or policy in linear work", () => {
+    const { input } = fixture();
+    const granted = defined(input.policy.reviewers[0], "policy reviewer");
+    const actor = { ...granted, extra: sharedDag(60).root } as ControlActor;
+    const byActor = boundedWalk(() => assertControlWriter(input.policy, input.organizationId, actor), 1000);
+    expect(byActor.error).toBeUndefined();
+    expect(byActor.calls).toBeLessThan(1000);
+    const policy = { ...input.policy, extra: sharedDag(60).root };
+    const byPolicy = boundedWalk(() => assertControlWriter(policy, input.organizationId, granted), 1000);
+    expect(byPolicy.error).toBeUndefined();
+    expect(byPolicy.calls).toBeLessThan(1000);
+  });
+
+  it("accepts a shared DAG in unused evidence details with the same results", () => {
+    const baseline = evaluateControls(fixture().input);
+    const s = fixture();
+    s.input.evidence.push({ id: "unused-shared", criterionIds: [], outcome: "supports", reliability: "strong",
+      observation: { details: sharedDag(50).root } });
+    let result: ReturnType<typeof evaluateControls> | undefined;
+    const walk = boundedWalk(() => { result = evaluateControls(s.input); }, 1000);
+    expect(walk.error).toBeUndefined();
+    expect(walk.calls).toBeLessThan(1000);
+    expect(result?.inputDigest).toBe(baseline.inputDigest);
+    expect(result?.results).toEqual(baseline.results);
+  });
+
+  it("still refuses a cycle deep inside a shared DAG with the guard's code", () => {
+    const { input } = fixture();
+    const granted = defined(input.policy.reviewers[0], "policy reviewer");
+    const { root, bottom } = sharedDag(40);
+    bottom.back = root;
+    const walk = boundedWalk(() => assertControlWriter(input.policy, input.organizationId, { ...granted, extra: root } as ControlActor), 1000);
+    expect(walk.calls).toBeLessThan(1000);
+    expectRefusedWith(walk.error, "CONTROL_REVIEWER_UNAUTHORIZED");
+  });
+
+  it("accepts the deepest allowed object and refuses one level deeper", () => {
+    const { input } = fixture();
+    const granted = defined(input.policy.reviewers[0], "policy reviewer");
+    // The actor is at depth 0, so nested(k) under it puts its innermost object at depth k + 1.
+    const deepest = { ...granted, extra: nested(MAX_DEPTH - 2) } as ControlActor;
+    expect(() => assertControlWriter(input.policy, input.organizationId, deepest)).not.toThrow();
+    const tooDeep = { ...granted, extra: nested(MAX_DEPTH - 1) } as ControlActor;
+    expectRefusal(() => assertControlWriter(input.policy, input.organizationId, tooDeep), "CONTROL_REVIEWER_UNAUTHORIZED");
+  });
+
+  it("rechecks the depth cap when a proven shared child is reached deeper", () => {
+    const { input } = fixture();
+    const granted = defined(input.policy.reviewers[0], "policy reviewer");
+    const shared = nested(MAX_DEPTH - 2);
+    expect(() => assertControlWriter(input.policy, input.organizationId, { ...granted, a: shared } as ControlActor)).not.toThrow();
+    // Proven first at depth 1 through `a`, then reached at depth 2 through `b.x`, one level too deep.
+    const twice = { ...granted, a: shared, b: { x: shared } } as ControlActor;
+    expectRefusal(() => assertControlWriter(input.policy, input.organizationId, twice), "CONTROL_REVIEWER_UNAUTHORIZED");
   });
 });

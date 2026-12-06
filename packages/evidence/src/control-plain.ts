@@ -1,0 +1,97 @@
+import { types } from "node:util";
+
+// Internal to the control guards; deliberately not re-exported from the package index.
+//
+// The control guards decide on the caller's own object, never on a serialized or
+// copied view of it. A view built with JSON.stringify lets the input choose what is
+// checked (an own toJSON, a getter, a Proxy trap) while the caller keeps and later
+// uses its original object. So instead of snapshotting, each guard first proves the
+// caller's object is inert data, reading every property exactly once from its own
+// data descriptor so that no getter or trap runs. After this returns true, ordinary
+// property reads on the same tree return those same values: nothing in the input can
+// execute in between.
+
+/** Deepest allowed object nesting: the root is at depth 0, and an object at this depth is refused. */
+export const MAX_DEPTH = 64;
+const INDEX_KEY = /^(0|[1-9][0-9]*)$/u;
+
+/**
+ * True only for an inert data tree: strings, numbers, booleans, null, undefined,
+ * arrays and plain objects, at every nesting level. Refused anywhere in the tree:
+ * a Proxy, an own accessor property, an own "toJSON" property, a prototype other than
+ * Object.prototype or null (Array.prototype for arrays), a symbol key, a
+ * non-enumerable key, a function, symbol or bigint value, a sparse array or an array
+ * with non-index properties, a cycle, and nesting deeper than MAX_DEPTH.
+ * A Proxy, live or revoked, is refused before any operation that could trap or
+ * throw on it, so guards call this before any other operation on their input.
+ * Work is linear in distinct objects and keys: an acyclic object reached again
+ * through another parent is not walked twice.
+ */
+export function isPlainDataTree(value: unknown): boolean {
+  return height(value, 0, [], new Map()) !== REFUSED;
+}
+
+const REFUSED = -2;
+const LEAF = -1;
+
+// The height of the object tree below `value` (0 for an object with no object
+// children, LEAF for a non-object), or REFUSED. `proven` maps each object whose whole
+// subtree already passed to that height, so a shared child is checked once.
+function height(value: unknown, depth: number, ancestors: object[], proven: Map<object, number>): number {
+  if (value === null || value === undefined) return LEAF;
+  const type = typeof value;
+  if (type === "string" || type === "number" || type === "boolean") return LEAF;
+  // One refusal per non-data kind; after these, typeof can only be "object".
+  if (type === "function") return REFUSED;
+  if (type === "symbol") return REFUSED;
+  if (type === "bigint") return REFUSED;
+  const object = value as object;
+  // First, before anything that can trap or throw: a revoked Proxy makes Array.isArray
+  // and Object.getPrototypeOf throw, and a live one answers through its traps.
+  if (types.isProxy(object)) return REFUSED;
+  // A repeat on the current path is a cycle, refused at once; the depth cap alone
+  // would walk every path of a branching cycle down to MAX_DEPTH.
+  if (ancestors.includes(object)) return REFUSED;
+  // A repeat off the current path is a shared child already proven plain. Its deepest
+  // object must still fit under the cap from here, exactly as a fresh walk would check.
+  const known = proven.get(object);
+  if (known !== undefined) return depth + known < MAX_DEPTH ? known : REFUSED;
+  if (depth >= MAX_DEPTH) return REFUSED;
+  const array = Array.isArray(object);
+  const prototype = Object.getPrototypeOf(object);
+  if (array ? prototype !== Array.prototype : prototype !== Object.prototype && prototype !== null) return REFUSED;
+  const keys = Reflect.ownKeys(object);
+  let elements = 0;
+  let length: unknown;
+  const children: unknown[] = [];
+  for (const key of keys) {
+    if (typeof key === "symbol") return REFUSED;
+    if (key === "toJSON") return REFUSED;
+    const descriptor = Object.getOwnPropertyDescriptor(object, key);
+    if (descriptor === undefined || !Object.hasOwn(descriptor, "value")) return REFUSED;
+    if (array && key === "length") { length = descriptor.value; continue; }
+    if (descriptor.enumerable !== true) return REFUSED;
+    if (array) {
+      if (!INDEX_KEY.test(key)) return REFUSED;
+      elements += 1;
+    }
+    children.push(descriptor.value);
+  }
+  // A real array never holds an index key at or above its length, so exactly
+  // `length` distinct index keys means it is dense from 0; fewer means a hole.
+  if (array && (typeof length !== "number" || elements !== length)) return REFUSED;
+  let tallest = LEAF;
+  ancestors.push(object);
+  try {
+    for (const child of children) {
+      const below = height(child, depth + 1, ancestors, proven);
+      if (below === REFUSED) return REFUSED;
+      if (below > tallest) tallest = below;
+    }
+  } finally {
+    ancestors.pop();
+  }
+  // Recorded only after the whole subtree passed.
+  proven.set(object, tallest + 1);
+  return tallest + 1;
+}
