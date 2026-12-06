@@ -27,7 +27,8 @@ const INDEX_KEY = /^(0|[1-9][0-9]*)$/u;
  * undefined, arrays and plain objects, at every nesting level. Refused anywhere in the tree:
  * a Proxy, an own accessor property, an own "toJSON" property, a prototype other than
  * Object.prototype or null (Array.prototype for arrays), a symbol key, a
- * non-enumerable key, a function, symbol or bigint value, NaN or an infinity, a sparse
+ * non-enumerable key, a function, symbol or bigint value, NaN or an infinity, an
+ * undefined array element (an undefined object member is accepted), a sparse
  * array or an array with any key other than its length and a canonical index below
  * that length, a cycle, nesting deeper than MAX_DEPTH, an object with more than
  * MAX_ENTRIES entries, and more than MAX_VALUES values visited in all.
@@ -95,6 +96,9 @@ function height(value: unknown, depth: number, ancestors: object[], proven: Map<
       // An element only at a canonical index below the length (so below 2^32 - 1). Any
       // other key, such as "4294967295", is not an element and could hide a hole.
       if (!INDEX_KEY.test(key) || Number(key) >= length) return REFUSED;
+      // An undefined element serializes as null, so a digest could not tell them apart.
+      // (An undefined object member is accepted: it is dropped from the text instead.)
+      if (descriptor.value === undefined) return REFUSED;
       elements += 1;
     }
     children.push(descriptor.value);

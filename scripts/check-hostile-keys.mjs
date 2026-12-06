@@ -1063,6 +1063,22 @@ const AUTHORITY_GUARDS = [
             ["granted reviewer nested past the depth cap", refused({ ...f.actor, extra: nestedChain(70) })],
             ["granted reviewer with a bigint value", refused({ ...f.actor, extra: 1n })],
             ["granted reviewer with a symbol value", refused({ ...f.actor, extra: Symbol("extra") })],
+            ["granted reviewer with an index-like key hiding a hole", refused({ ...f.actor, extra: (() => {
+              const holed = ["x"];
+              holed.length = 2;
+              holed["4294967295"] = "y";
+              return holed;
+            })() })],
+            ["granted reviewer with NaN", refused({ ...f.actor, extra: NaN })],
+            ["granted reviewer with an undefined array element", refused({ ...f.actor, extra: [1, undefined] })],
+            ["granted reviewer with 10,001 entries in one object", refused({ ...f.actor,
+              extra: Object.fromEntries(Array.from({ length: 10_001 }, (_, i) => [`k${i}`, i])) })],
+            // The walk visits actor, kind, id, root, 20 arrays, 20 * 9,998 elements and 17 numbers:
+            // 200,001 values, one over the budget.
+            ["granted reviewer one value over the walk budget", refused({ ...f.actor, extra: Object.fromEntries([
+              ...Array.from({ length: 20 }, (_, i) => [`a${i}`, new Array(9_998).fill(0)]),
+              ...Array.from({ length: 17 }, (_, i) => [`n${i}`, i]),
+            ]) })],
             ["granted reviewer with a cycle inside shared data", () => withinWalkBound(refused({ ...f.actor, extra: root }))],
           ];
         },
@@ -2220,21 +2236,9 @@ let validators = 0;
 let guardProbes = 0;
 let failed = false;
 
-// Every governance guard must carry guard-specific spoofs; a missing list fails here
-// and an empty one fails in the loop below.
-const GOVERNANCE_EXPORTS = [
-  "assertControlWriter",
-  "evaluateControls",
-  "assertControlAssessmentIntegrity",
-  "assertControlTransitionApplyRequest",
-  "assertControlReassessmentReceipt",
-];
-for (const name of GOVERNANCE_EXPORTS) {
-  if (!AUTHORITY_GUARDS.some((guard) => guard.export === name && typeof guard.spoofs === "function")) {
-    console.error(`  ${name}: no spoofs list — every governance guard must carry guard-specific spoofs`);
-    failed = true;
-  }
-}
+// Exports of the evidence package that carry at least one non-empty spoofs list;
+// checked against the package's governance exports after the guard loop.
+const spoofedExports = new Set();
 const skipped = [];
 
 for (const { dir, name: pkg } of packages) {
@@ -2270,6 +2274,8 @@ for (const { dir, name: pkg } of packages) {
 }
 
 // --- authority guards -------------------------------------------------------
+const GOVERNANCE_PACKAGE = "@getsimpledirect/vinci-evidence";
+const GOVERNANCE_EXPORT = /^assertControl|^evaluateControls$/;
 for (const guard of AUTHORITY_GUARDS) {
   const dir = packageDirs.get(guard.pkg);
   if (dir === undefined) {
@@ -2307,6 +2313,7 @@ for (const guard of AUTHORITY_GUARDS) {
     console.error(`  ${guard.label}: spoof fixtures THREW: ${error?.message ?? error}`);
     failed = true;
   }
+  if (spoofs.length > 0) spoofedExports.add(`${guard.pkg}.${guard.export}`);
   if (guard.spoofs && spoofs.length === 0) {
     console.error(`  ${guard.label}: empty spoofs list — every governance guard must carry guard-specific spoofs`);
     failed = true;
@@ -2348,6 +2355,31 @@ for (const guard of AUTHORITY_GUARDS) {
     if (threw !== undefined) {
       console.error(`  ${guard.label} on ${shape}: THREW: ${threw} — a guard must refuse, not throw`);
       failed = true;
+    }
+  }
+}
+
+// --- every governance guard carries guard-specific spoofs -------------------
+// The set is derived from the evidence package's own exports by name, so a new
+// governance guard cannot be added without spoofs, or registered under another name.
+{
+  const dir = packageDirs.get(GOVERNANCE_PACKAGE);
+  const entry = dir === undefined ? undefined : join(root, "packages", dir, "dist", "index.js");
+  if (entry === undefined || !existsSync(entry)) {
+    console.error(`  ${GOVERNANCE_PACKAGE}: not built — governance guard spoofs cannot be checked`);
+    failed = true;
+  } else {
+    const mod = await import(pathToFileURL(entry).href);
+    const governance = Object.keys(mod).filter((name) => GOVERNANCE_EXPORT.test(name) && typeof mod[name] === "function");
+    if (governance.length === 0) {
+      console.error(`  ${GOVERNANCE_PACKAGE}: no governance guard exports found — the name pattern is stale`);
+      failed = true;
+    }
+    for (const name of governance) {
+      if (!spoofedExports.has(`${GOVERNANCE_PACKAGE}.${name}`)) {
+        console.error(`  ${GOVERNANCE_PACKAGE}.${name}: no registry entry with a non-empty spoofs list`);
+        failed = true;
+      }
     }
   }
 }

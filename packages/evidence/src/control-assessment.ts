@@ -113,9 +113,18 @@ function resolveExpiryMillis(value: unknown): number {
 export function assertControlWriter(policy: ControlAuthorityPolicy, organizationId: string, actor: ControlActor): void {
   const plainPolicy = ownDataOrFail(policy, "CONTROL_REVIEWER_UNAUTHORIZED", "No effective control reviewer grant for this principal", 403);
   const plainActor = ownDataOrFail(actor, "CONTROL_REVIEWER_UNAUTHORIZED", "No effective control reviewer grant for this principal", 403);
-  if (!isNonBlankText(organizationId) || plainPolicy.organizationId !== organizationId
-    || !Array.isArray(plainPolicy.reviewers) || !isActor(plainActor)
-    || !plainPolicy.reviewers.some(entry => isActor(entry) && entry.kind === plainActor.kind && entry.id === plainActor.id))
+  decideWriter(plainPolicy, organizationId, plainActor);
+}
+// The writer decision alone, for data its caller has already proven inert with the
+// walk: the same checks, code and message as assertControlWriter, without walking
+// the policy again. evaluateControls uses it once per out-of-scope control, so the
+// policy is walked once per evaluation rather than once per control.
+function decideWriter(policy: unknown, organizationId: unknown, actor: unknown): void {
+  if (!isPlainObject(policy) || !isActor(actor))
+    fail("CONTROL_REVIEWER_UNAUTHORIZED", "No effective control reviewer grant for this principal", 403);
+  const { kind, id } = actor;
+  if (!isNonBlankText(organizationId) || policy.organizationId !== organizationId || !Array.isArray(policy.reviewers)
+    || !policy.reviewers.some((entry: unknown) => isActor(entry) && entry.kind === kind && entry.id === id))
     fail("CONTROL_REVIEWER_UNAUTHORIZED", "No effective control reviewer grant for this principal", 403);
 }
 
@@ -215,7 +224,8 @@ export function evaluateControls(input: {
       if (!a || a.status !== "GRANTED" || !a.approver || !isCanonicalTimestamp(a.resolvedAt)
         || isStrictlyAfter(a.resolvedAt, asOf) || !isStrictlyAfter(a.expiresAt, asOf))
         fail("CONTROL_APPROVAL_NOT_EFFECTIVE", "Reviewer approval is missing, pending, denied or expired", 403);
-      assertControlWriter(policy, organizationId, a.approver);
+      // The policy and the approval are both inside the input the root walk proved.
+      decideWriter(policy, organizationId, a.approver);
       const action = isPlainObject(a.requestedAction) ? a.requestedAction : undefined;
       const scope = isPlainObject(a.scope) ? a.scope : undefined;
       const resolution = isPlainObject(a.resolution) ? a.resolution : undefined;

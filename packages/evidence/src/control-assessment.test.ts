@@ -920,7 +920,47 @@ describe("control guards bound the walk and refuse values a digest cannot tell a
       Object.assign(s.observation("met-scope").observation, { score: number });
       expectRefusal(() => evaluateControls(s.input), "CONTROL_INVALID_INPUT");
     }
-    expect(isPlainDataTree({ value: undefined, list: [undefined] })).toBe(true);
+    expect(isPlainDataTree({ value: undefined })).toBe(true);
     expect(isPlainDataTree({ value: -0, small: 5e-324, large: Number.MAX_VALUE })).toBe(true);
+  });
+});
+
+describe("control guards refuse undefined array elements and walk the policy once", () => {
+  it("refuses undefined array elements, which digest as null, and keeps undefined members", () => {
+    for (const list of [[undefined], [1, undefined]]) {
+      expect(isPlainDataTree(list)).toBe(false);
+      const { input } = fixture();
+      const granted = defined(input.policy.reviewers[0], "policy reviewer");
+      const actor = { ...granted, list } as ControlActor;
+      expectRefusal(() => assertControlWriter(input.policy, input.organizationId, actor), "CONTROL_REVIEWER_UNAUTHORIZED");
+      const s = fixture();
+      Object.assign(s.observation("met-scope").observation, { list });
+      expectRefusal(() => evaluateControls(s.input), "CONTROL_INVALID_INPUT");
+      const record = assess();
+      expectRefusal(() => assertControlAssessmentIntegrity(reseal({ ...record, request: { ...record.request, list } } as ControlAssessment)),
+        "CONTROL_ASSESSMENT_INTEGRITY");
+    }
+    expect(isPlainDataTree({ a: undefined })).toBe(true);
+    const s = fixture();
+    Object.assign(s.observation("met-scope").observation, { note: undefined });
+    expect(evaluateControls(s.input).inputDigest).toBe(evaluateControls(fixture().input).inputDigest);
+  });
+
+  it("walks the policy once per evaluation, not once per out-of-scope control", () => {
+    // 200 out-of-scope controls, each approved, and a policy carrying 2,000 objects.
+    // (The policy is digested once per such control, so it stays small enough for the
+    // canonical budget.) A walk per control would make 200 * 2,000 Reflect.ownKeys calls.
+    const controls = 200;
+    const objects = 2_000;
+    const s = exemptFixture(controls, 0);
+    const extra: Record<string, object> = {};
+    for (let i = 0; i < objects; i += 1) extra[`k${i}`] = {};
+    Object.assign(s.input.policy, { extra });
+    const limit = objects + 50 * controls;
+    let results: ReturnType<typeof evaluateControls>["results"] = [];
+    const walk = boundedWalk(() => { results = evaluateControls(s.input).results; }, limit);
+    expect(walk.error).toBeUndefined();
+    expect(walk.calls).toBeLessThan(limit);
+    expect(results.filter(r => r.disposition === "not_applicable")).toHaveLength(controls + 1);
   });
 });
