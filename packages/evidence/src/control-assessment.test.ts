@@ -585,6 +585,8 @@ function expectRefusedWith(error: unknown, code: string) {
 }
 
 // Acyclic, but every level is reachable twice: 2^levels paths over levels + 1 objects.
+const DIGESTED_DAG_LEVELS = 40;
+
 function sharedDag(levels: number): { root: Record<string, unknown>; bottom: Record<string, unknown> } {
   const bottom: Record<string, unknown> = {};
   let root = bottom;
@@ -727,20 +729,32 @@ describe("control guards bound the canonical size of digested data", () => {
   });
 
   it("refuses shared data whose canonical text is too large in each digested input, quickly", () => {
-    const evaluateWith = (place: (s: ReturnType<typeof fixture>, dag: Record<string, unknown>) => void) => {
+    // 40 levels: 2^40 leaves is far over the 8 MiB budget, while the nesting stays well under the
+    // 64-level depth cap, so the size budget (not the depth cap) is what answers for every input.
+    type Place = (s: ReturnType<typeof fixture>, dag: Record<string, unknown>) => void;
+    const evaluateWith = (place: Place, levels = DIGESTED_DAG_LEVELS) => {
       const s = fixture();
-      place(s, sharedDag(60).root);
+      place(s, sharedDag(levels).root);
       return () => evaluateControls(s.input);
     };
+    const places: Place[] = [
+      (s, dag) => Object.assign(s.input.policy, { extra: dag }),
+      (s, dag) => Object.assign(s.input.request, { extra: dag }),
+      (s, dag) => Object.assign(s.observation("met-scope").observation, { extra: dag }),
+      (s, dag) => Object.assign(s.approval, { extra: dag }),
+    ];
+    // Control: the same placements with a small shared DAG are accepted, so the refusals below
+    // come from the size budget, not from where the data sits.
+    for (const place of places) {
+      const walk = boundedWork(evaluateWith(place, 10), 100000);
+      expect(walk.error).toBeUndefined();
+    }
     const record = assess();
     const runs: Array<() => unknown> = [
-      evaluateWith((s, dag) => Object.assign(s.input.policy, { extra: dag })),
-      evaluateWith((s, dag) => Object.assign(s.input.request, { extra: dag })),
-      evaluateWith((s, dag) => Object.assign(s.observation("met-scope").observation, { extra: dag })),
-      evaluateWith((s, dag) => Object.assign(s.approval, { extra: dag })),
+      ...places.map((place) => evaluateWith(place)),
       // The record keeps a well-formed digest field: size is refused before any digest is compared.
-      () => assertControlAssessmentIntegrity({ ...record, request: { ...record.request, extra: sharedDag(60).root } } as unknown as ControlAssessment),
-      () => assertControlAssessmentIntegrity({ ...record, results: [...record.results, sharedDag(60).root] } as unknown as ControlAssessment),
+      () => assertControlAssessmentIntegrity({ ...record, request: { ...record.request, extra: sharedDag(DIGESTED_DAG_LEVELS).root } } as unknown as ControlAssessment),
+      () => assertControlAssessmentIntegrity({ ...record, results: [...record.results, sharedDag(DIGESTED_DAG_LEVELS).root] } as unknown as ControlAssessment),
     ];
     for (const run of runs) {
       const walk = boundedWork(run);
