@@ -51,7 +51,8 @@ const isPlainObject = (value: unknown): value is Record<string, unknown> =>
 
 export function assertControlTransitionApplyRequest(value: unknown): asserts value is ControlTransitionApplyRequest {
   // Decide on the caller's own object once it is proven inert, never on a copy. The
-  // inertness check runs first: it is the only one safe on a revoked Proxy.
+  // inertness check runs first: it is the only one safe on a revoked Proxy. It also
+  // applies the snapshot's limits, its 1,000,000-byte size limit among them.
   if (!isPlainDataTree(value) || !isPlainObject(value)) {
     throw new ControlAssessmentError("TRANSITION_INVALID_REQUEST", "Expected transition request");
   }
@@ -115,7 +116,8 @@ export function assertControlReassessmentReceipt(record: ControlReassessmentRece
       || !isDigest(digest)) {
     throw new ControlAssessmentError("TRANSITION_RECEIPT_INTEGRITY", "Invalid native reassessment receipt");
   }
-  // Measured before building or hashing the canonical text.
+  // Measured before building or hashing the canonical text. The walk's record limit
+  // already bounds the body; this budget still refuses while a prototype defines toJSON.
   const refusal = canonicalBudget()(body);
   if (refusal !== undefined) throw new ControlAssessmentError("CONTROL_INPUT_TOO_LARGE", refusal, 413);
   if (controlDigest(body) !== digest) {

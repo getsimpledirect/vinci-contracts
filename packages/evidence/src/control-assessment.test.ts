@@ -17,7 +17,7 @@ import {
   type ControlInput,
   type ControlRuleset,
 } from "./index.ts";
-import { isPlainDataTree, MAX_DEPTH, MAX_ENTRIES, MAX_VALUES } from "./control-plain.ts";
+import { isPlainDataTree, MAX_DEPTH, MAX_ENTRIES, MAX_RECORD_BYTES, MAX_VALUES } from "./control-plain.ts";
 import { Buffer } from "node:buffer";
 import { types } from "node:util";
 import { canonicalBudget, canonicalByteLength, escapedStringBytes, MAX_CANONICAL_BYTES } from "./control-canonical-size.ts";
@@ -455,22 +455,32 @@ describe("control guards decide on the caller's own data", () => {
     expectRefusal(() => assertControlAssessmentIntegrity(reseal({ ...record, results } as ControlAssessment)), "CONTROL_ASSESSMENT_INTEGRITY");
   });
 
-  it("accepts optional fields given as explicit undefined, with the same results", () => {
-    const baseline = evaluateControls(fixture().input);
-    const s = fixture();
-    const loose = s.controls.met as unknown as Record<string, unknown>;
-    loose.applicabilityReason = undefined;
-    loose.reviewerApprovalId = undefined;
-    (s.observation("met-scope") as unknown as Record<string, unknown>).supersedesEvidenceId = undefined;
-    (s.resolutionScope as Record<string, unknown>).unused = undefined;
-    const result = evaluateControls(s.input);
-    expect(result.inputDigest).toBe(baseline.inputDigest);
-    expect(result.results).toEqual(baseline.results);
-    const record = assess(s.input);
+  it("refuses fields given as explicit undefined, as the snapshot did", () => {
+    expect(evaluateControls(fixture().input).results).toHaveLength(5);
+    const placements: Array<(s: ReturnType<typeof fixture>) => void> = [
+      s => { (s.controls.met as unknown as Record<string, unknown>).applicabilityReason = undefined; },
+      s => { (s.controls.met as unknown as Record<string, unknown>).reviewerApprovalId = undefined; },
+      s => { (s.observation("met-scope") as unknown as Record<string, unknown>).supersedesEvidenceId = undefined; },
+      s => { (s.resolutionScope as Record<string, unknown>).unused = undefined; },
+    ];
+    for (const place of placements) {
+      const s = fixture();
+      place(s);
+      expectRefusal(() => evaluateControls(s.input), "CONTROL_INVALID_INPUT");
+    }
+    const record = assess();
     expect(() => assertControlAssessmentIntegrity(record)).not.toThrow();
     const results = record.results.map(item => item.disposition === "met"
       ? { ...item, applicability: { ...item.applicability, reviewerDecision: undefined } } : item);
-    expect(() => assertControlAssessmentIntegrity({ ...record, results } as unknown as ControlAssessment)).not.toThrow();
+    const loose = { ...record, results } as unknown as ControlAssessment;
+    // The digest drops an undefined member, so the sealed digest still matches: only the walk refuses it.
+    expect(reseal(loose).digest).toBe(record.digest);
+    expectRefusal(() => assertControlAssessmentIntegrity(loose), "CONTROL_ASSESSMENT_INTEGRITY");
+    const { input } = fixture();
+    const granted = defined(input.policy.reviewers[0], "policy reviewer");
+    expectRefusal(() => assertControlWriter(input.policy, input.organizationId, { ...granted, note: undefined } as ControlActor),
+      "CONTROL_REVIEWER_UNAUTHORIZED");
+    expect(() => assertControlWriter(input.policy, input.organizationId, { ...granted })).not.toThrow();
   });
 });
 
@@ -484,6 +494,36 @@ function nested(depth: number): Record<string, unknown> {
   let value: Record<string, unknown> = { leaf: true };
   for (let i = 0; i < depth; i += 1) value = { next: value };
   return value;
+}
+
+// The snapshot's three measures of `value`, as it took them while serializing: every
+// value seen, a running count charging each string its length plus 2, every other value
+// 1 and each non-empty key its length plus 3, and the UTF-8 length of the JSON text.
+// It refused more than MAX_VALUES values, or either size above MAX_RECORD_BYTES.
+function snapshotMeasure(value: unknown): { values: number; lower: number; bytes: number } {
+  let values = 0;
+  let lower = 0;
+  const text = JSON.stringify(value, (key: string, entry: unknown) => {
+    values += 1;
+    lower += typeof entry === "string" ? entry.length + 2 : 1;
+    if (key.length > 0) lower += key.length + 3;
+    return entry;
+  }) as string | undefined;
+  return { values, lower, bytes: text === undefined ? 0 : Buffer.byteLength(text, "utf8") };
+}
+
+// The larger of the snapshot's two size measures.
+function recordSize(value: unknown): number {
+  const { lower, bytes } = snapshotMeasure(value);
+  return Math.max(lower, bytes);
+}
+
+// `make(n)` grows one ASCII string by n characters, which adds n to both size measures;
+// the result measures exactly `size`.
+function grownTo<T>(size: number, make: (n: number) => T): T {
+  const grown = make(size - recordSize(make(0)));
+  expect(recordSize(grown)).toBe(size);
+  return grown;
 }
 
 describe("control guards refuse with their own code, never a native error", () => {
@@ -539,7 +579,7 @@ describe("control guards refuse with their own code, never a native error", () =
     for (const [, actor] of values) {
       expectRefusal(() => assertControlWriter(input.policy, input.organizationId, actor as ControlActor), "CONTROL_REVIEWER_UNAUTHORIZED");
     }
-    expect(() => assertControlWriter(input.policy, input.organizationId, { ...granted, extra: nested(60) } as ControlActor)).not.toThrow();
+    expect(() => assertControlWriter(input.policy, input.organizationId, { ...granted, extra: nested(MAX_DEPTH - 1) } as ControlActor)).not.toThrow();
     const s = fixture();
     const details: Record<string, unknown> = {};
     details.self = details;
@@ -586,7 +626,9 @@ function expectRefusedWith(error: unknown, code: string) {
 }
 
 // Acyclic, but every level is reachable twice: 2^levels paths over levels + 1 objects.
-const DIGESTED_DAG_LEVELS = 40;
+// Written out, a DAG of L levels is 2^(L+1) - 1 values and 13 * 2^L - 11 bytes: within
+// every limit up to 16 levels, over the value and byte limits from 17.
+const OVERSIZED_DAG_LEVELS = 20;
 
 function sharedDag(levels: number): { root: Record<string, unknown>; bottom: Record<string, unknown> } {
   const bottom: Record<string, unknown> = {};
@@ -595,25 +637,46 @@ function sharedDag(levels: number): { root: Record<string, unknown>; bottom: Rec
   return { root, bottom };
 }
 
-describe("control guards walk shared data once", () => {
-  it("accepts a 60-level shared DAG in a writer actor or policy in linear work", () => {
+describe("control guards walk shared data once, and charge it at every occurrence", () => {
+  it("accepts a 16-level shared DAG in a writer actor or policy in linear work", () => {
     const { input } = fixture();
     const granted = defined(input.policy.reviewers[0], "policy reviewer");
-    const actor = { ...granted, extra: sharedDag(60).root } as ControlActor;
+    const actor = { ...granted, extra: sharedDag(16).root } as ControlActor;
+    const measured = snapshotMeasure(actor);
+    expect(measured.values).toBeLessThanOrEqual(MAX_VALUES);
+    expect(Math.max(measured.lower, measured.bytes)).toBeLessThanOrEqual(MAX_RECORD_BYTES);
     const byActor = boundedWalk(() => assertControlWriter(input.policy, input.organizationId, actor), 1000);
     expect(byActor.error).toBeUndefined();
-    expect(byActor.calls).toBeLessThan(1000);
-    const policy = { ...input.policy, extra: sharedDag(60).root };
+    expect(byActor.calls).toBeLessThan(100);
+    const policy = { ...input.policy, extra: sharedDag(16).root };
     const byPolicy = boundedWalk(() => assertControlWriter(policy, input.organizationId, granted), 1000);
     expect(byPolicy.error).toBeUndefined();
-    expect(byPolicy.calls).toBeLessThan(1000);
+    expect(byPolicy.calls).toBeLessThan(100);
+  });
+
+  it("refuses a 17-level shared DAG, over the limits only when written out, in linear work", () => {
+    const { input } = fixture();
+    const granted = defined(input.policy.reviewers[0], "policy reviewer");
+    const actor = { ...granted, extra: sharedDag(17).root } as ControlActor;
+    // 18 distinct objects, but written out 2^18 - 1 of them: the snapshot counted them all.
+    expect(snapshotMeasure(actor).values).toBeGreaterThan(MAX_VALUES);
+    const byActor = boundedWalk(() => assertControlWriter(input.policy, input.organizationId, actor), 1000);
+    expectRefusedWith(byActor.error, "CONTROL_REVIEWER_UNAUTHORIZED");
+    expect(byActor.calls).toBeLessThan(100);
+    const policy = { ...input.policy, extra: sharedDag(17).root };
+    const byPolicy = boundedWalk(() => assertControlWriter(policy, input.organizationId, granted), 1000);
+    expectRefusedWith(byPolicy.error, "CONTROL_REVIEWER_UNAUTHORIZED");
+    expect(byPolicy.calls).toBeLessThan(100);
+    // The same data written out as a tree is refused alike.
+    expect(isPlainDataTree(JSON.parse(JSON.stringify(actor)))).toBe(false);
+    expect(isPlainDataTree(JSON.parse(JSON.stringify({ ...granted, extra: sharedDag(16).root })))).toBe(true);
   });
 
   it("accepts a shared DAG in unused evidence details with the same results", () => {
     const baseline = evaluateControls(fixture().input);
     const s = fixture();
     s.input.evidence.push({ id: "unused-shared", criterionIds: [], outcome: "supports", reliability: "strong",
-      observation: { details: sharedDag(50).root } });
+      observation: { details: sharedDag(12).root } });
     let result: ReturnType<typeof evaluateControls> | undefined;
     const walk = boundedWalk(() => { result = evaluateControls(s.input); }, 1000);
     expect(walk.error).toBeUndefined();
@@ -625,16 +688,17 @@ describe("control guards walk shared data once", () => {
   it("still refuses a cycle deep inside a shared DAG with the guard's code", () => {
     const { input } = fixture();
     const granted = defined(input.policy.reviewers[0], "policy reviewer");
-    const { root, bottom } = sharedDag(40);
+    const { root, bottom } = sharedDag(20);
     bottom.back = root;
     const walk = boundedWalk(() => assertControlWriter(input.policy, input.organizationId, { ...granted, extra: root } as ControlActor), 1000);
     expect(walk.calls).toBeLessThan(1000);
     expectRefusedWith(walk.error, "CONTROL_REVIEWER_UNAUTHORIZED");
-    // The cycle closes at depth 41. Refused there, the walk reflects on 42 objects; left to
-    // the depth cap, it would go on to one object per level, MAX_DEPTH in all.
+    // The cycle closes at depth 22. Refused there, the walk reflects on 22 objects (the actor
+    // and 21 of the DAG); left to the depth cap, it would go on down to depth MAX_DEPTH.
     let plain: boolean | undefined;
     const alone = boundedWalk(() => { plain = isPlainDataTree({ ...granted, extra: root }); }, 1000);
     expect(plain).toBe(false);
+    expect(alone.calls).toBe(22);
     expect(alone.calls).toBeLessThan(MAX_DEPTH);
   });
 
@@ -642,20 +706,92 @@ describe("control guards walk shared data once", () => {
     const { input } = fixture();
     const granted = defined(input.policy.reviewers[0], "policy reviewer");
     // The actor is at depth 0, so nested(k) under it puts its innermost object at depth k + 1.
-    const deepest = { ...granted, extra: nested(MAX_DEPTH - 2) } as ControlActor;
+    const deepest = { ...granted, extra: nested(MAX_DEPTH - 1) } as ControlActor;
     expect(() => assertControlWriter(input.policy, input.organizationId, deepest)).not.toThrow();
-    const tooDeep = { ...granted, extra: nested(MAX_DEPTH - 1) } as ControlActor;
+    const tooDeep = { ...granted, extra: nested(MAX_DEPTH) } as ControlActor;
     expectRefusal(() => assertControlWriter(input.policy, input.organizationId, tooDeep), "CONTROL_REVIEWER_UNAUTHORIZED");
   });
 
   it("rechecks the depth cap when a proven shared child is reached deeper", () => {
     const { input } = fixture();
     const granted = defined(input.policy.reviewers[0], "policy reviewer");
-    const shared = nested(MAX_DEPTH - 2);
+    const shared = nested(MAX_DEPTH - 1);
     expect(() => assertControlWriter(input.policy, input.organizationId, { ...granted, a: shared } as ControlActor)).not.toThrow();
     // Proven first at depth 1 through `a`, then reached at depth 2 through `b.x`, one level too deep.
     const twice = { ...granted, a: shared, b: { x: shared } } as ControlActor;
     expectRefusal(() => assertControlWriter(input.policy, input.organizationId, twice), "CONTROL_REVIEWER_UNAUTHORIZED");
+  });
+
+  it("charges a shared subtree's values at every occurrence, exactly at the value limit and one more", () => {
+    const { input } = fixture();
+    const granted = defined(input.policy.reviewers[0], "policy reviewer");
+    // Ten-way arrays over one shared unit: seven distinct objects, about 200,000 values written out.
+    const unit = { "": new Array<number>(10).fill(0) };
+    const t1 = new Array<unknown>(10).fill(unit);
+    const t2 = new Array<unknown>(10).fill(t1);
+    const t3 = new Array<unknown>(10).fill(t2);
+    const t4 = new Array<unknown>(10).fill(t3);
+    const base: Record<string, unknown> = { ...granted, a: t4, m: t1 };
+    for (const key of ["b", "c", "d", "e", "f", "g"]) base[key] = t3;
+    for (const key of ["h", "i", "j", "k", "l"]) base[key] = t2;
+    for (const key of ["n", "o", "p"]) base[key] = unit;
+    const padded = (count: number): ControlActor => {
+      const actor: Record<string, unknown> = { ...base };
+      for (let i = 0; i < count; i += 1) actor[`z${i}`] = 0;
+      return actor as ControlActor;
+    };
+    const fill = MAX_VALUES - snapshotMeasure(padded(0)).values;
+    expect(fill).toBeGreaterThan(0);
+    const atLimit = padded(fill);
+    const over = padded(fill + 1);
+    expect(snapshotMeasure(atLimit).values).toBe(MAX_VALUES);
+    expect(snapshotMeasure(over).values).toBe(MAX_VALUES + 1);
+    // Both sizes stay under their limit, so only the value count can refuse.
+    expect(recordSize(over)).toBeLessThan(MAX_RECORD_BYTES);
+    const accepted = boundedWalk(() => assertControlWriter(input.policy, input.organizationId, atLimit), 1000);
+    expect(accepted.error).toBeUndefined();
+    expect(accepted.calls).toBeLessThan(100);
+    const refused = boundedWalk(() => assertControlWriter(input.policy, input.organizationId, over), 1000);
+    expectRefusedWith(refused.error, "CONTROL_REVIEWER_UNAUTHORIZED");
+    // The same data written out as a tree gets the same answers.
+    expect(isPlainDataTree(JSON.parse(JSON.stringify(atLimit)))).toBe(true);
+    expect(isPlainDataTree(JSON.parse(JSON.stringify(over)))).toBe(false);
+  });
+
+  it("charges array elements their index as the snapshot did, at every occurrence, exactly at the limit", () => {
+    const { input } = fixture();
+    const granted = defined(input.policy.reviewers[0], "policy reviewer");
+    // Twelve references to one array of 9,999 zeros: under 300 KB written out, but the
+    // snapshot's running count charges each element its index's length plus 3. The pad
+    // sits under an empty key, which that count charges nothing.
+    const shared = new Array<number>(9_999).fill(0);
+    const actorWith = (pad: number) => ({ ...granted, rows: new Array<unknown>(12).fill(shared), "": "x".repeat(pad) }) as ControlActor;
+    const atLimit = grownTo(MAX_RECORD_BYTES, actorWith);
+    const measured = snapshotMeasure(atLimit);
+    expect(measured.lower).toBe(MAX_RECORD_BYTES);
+    expect(measured.bytes).toBeLessThan(MAX_RECORD_BYTES / 2);
+    expect(measured.values).toBeLessThan(MAX_VALUES);
+    expect(() => assertControlWriter(input.policy, input.organizationId, atLimit)).not.toThrow();
+    const over = { ...atLimit, "": `${(atLimit as unknown as Record<string, string>)[""] ?? ""}x` } as ControlActor;
+    expect(snapshotMeasure(over).lower).toBe(MAX_RECORD_BYTES + 1);
+    expectRefusal(() => assertControlWriter(input.policy, input.organizationId, over), "CONTROL_REVIEWER_UNAUTHORIZED");
+    expect(isPlainDataTree(JSON.parse(JSON.stringify(atLimit)))).toBe(true);
+    expect(isPlainDataTree(JSON.parse(JSON.stringify(over)))).toBe(false);
+  });
+
+  it("charges a shared subtree's escaped bytes at every occurrence", () => {
+    const { input } = fixture();
+    const granted = defined(input.policy.reviewers[0], "policy reviewer");
+    // Each quote escapes to two bytes: one reference is about 500 KB written out, two pass
+    // the byte limit, while the running count (one per character) stays near half of it.
+    const shared = { t: '"'.repeat(250_001) };
+    const once = { ...granted, a: shared } as ControlActor;
+    const twice = { ...granted, a: shared, b: shared } as ControlActor;
+    expect(snapshotMeasure(twice).bytes).toBeGreaterThan(MAX_RECORD_BYTES);
+    expect(snapshotMeasure(twice).lower).toBeLessThan(MAX_RECORD_BYTES);
+    expect(() => assertControlWriter(input.policy, input.organizationId, once)).not.toThrow();
+    expectRefusal(() => assertControlWriter(input.policy, input.organizationId, twice), "CONTROL_REVIEWER_UNAUTHORIZED");
+    expect(isPlainDataTree(JSON.parse(JSON.stringify(twice)))).toBe(false);
   });
 });
 
@@ -710,6 +846,38 @@ function exemptFixture(count: number, policyNoteBytes: number) {
   return s;
 }
 
+// The bytes evaluateControls charges its digest budget for `input`, as it digests: per
+// control its rule, and per out-of-scope control its binding body, its approval and the
+// policy; then the input digest. `bindings` is the part charged for binding bodies.
+function digestedBytes(input: Parameters<typeof evaluateControls>[0]): { total: number; bindings: number } {
+  const bytes = (value: unknown): number => defined(canonicalBytes(value), "canonical bytes");
+  let total = 0;
+  let bindings = 0;
+  for (const c of input.request.controls) {
+    const rule = defined(input.policy.rulesets.find(r => r.id === c.ruleset.id && r.version === c.ruleset.version), "control rule");
+    total += bytes(rule);
+    if (!rule.appliesTo.includes(c.scope.workflowKind)) {
+      const binding = bytes({ criterionId: c.criterionId, ruleset: c.ruleset, scope: c.scope,
+        proposedDisposition: "not_applicable", reason: c.applicabilityReason });
+      const approval = defined(input.approvals.find(a => a.id === c.reviewerApprovalId), "control approval");
+      bindings += binding;
+      total += binding + bytes(approval) + bytes(input.policy);
+    }
+  }
+  // Every observation and approval of these fixtures is used, and order does not change a length.
+  total += bytes({ policy: input.policy, request: input.request, evidence: input.evidence, approvals: input.approvals });
+  return { total, bindings };
+}
+
+// 80 extra out-of-scope controls over a 95 KB policy note, so the policy is digested 82
+// times; `noteBytes` on one used observation, digested once, tunes the total byte by byte
+// while the input stays well within the record limits.
+function digestSized(noteBytes: number) {
+  const s = exemptFixture(80, 95_000);
+  Object.assign(s.observation("met-scope").observation, { notes: "n".repeat(noteBytes) });
+  return { input: s.input, ...digestedBytes(s.input) };
+}
+
 describe("control guards bound the canonical size of digested data", () => {
   it("computes the exact canonical byte length on fixtures and edge-case data", () => {
     const s = fixture();
@@ -735,11 +903,11 @@ describe("control guards bound the canonical size of digested data", () => {
     expect(walk.error).toBeUndefined();
   });
 
-  it("refuses shared data whose canonical text is too large in each digested input, quickly", () => {
-    // 40 levels: 2^40 leaves is far over the 8 MiB budget, while the nesting stays well under the
-    // 64-level depth cap, so the size budget (not the depth cap) is what answers for every input.
+  it("refuses shared data whose written-out size passes the record limits in each guarded input, quickly", () => {
+    // 20 levels: 2^21 - 1 values written out, far over the value limit, while the nesting stays
+    // under the 32-level depth cap, so the walk's per-occurrence count (not the depth cap) answers.
     type Place = (s: ReturnType<typeof fixture>, dag: Record<string, unknown>) => void;
-    const evaluateWith = (place: Place, levels = DIGESTED_DAG_LEVELS) => {
+    const evaluateWith = (place: Place, levels = OVERSIZED_DAG_LEVELS) => {
       const s = fixture();
       place(s, sharedDag(levels).root);
       return () => evaluateControls(s.input);
@@ -751,22 +919,24 @@ describe("control guards bound the canonical size of digested data", () => {
       (s, dag) => Object.assign(s.approval, { extra: dag }),
     ];
     // Control: the same placements with a small shared DAG are accepted, so the refusals below
-    // come from the size budget, not from where the data sits.
+    // come from the size of the data, not from where it sits.
     for (const place of places) {
       const walk = boundedWork(evaluateWith(place, 10), 100000);
       expect(walk.error).toBeUndefined();
     }
     const record = assess();
-    const runs: Array<() => unknown> = [
-      ...places.map((place) => evaluateWith(place)),
+    const request = { ...record.request, extra: sharedDag(OVERSIZED_DAG_LEVELS).root };
+    const results = [...record.results, sharedDag(OVERSIZED_DAG_LEVELS).root];
+    const runs: Array<[() => unknown, string]> = [
+      ...places.map((place): [() => unknown, string] => [evaluateWith(place), "CONTROL_INVALID_INPUT"]),
       // The record keeps a well-formed digest field: size is refused before any digest is compared.
-      () => assertControlAssessmentIntegrity({ ...record, request: { ...record.request, extra: sharedDag(DIGESTED_DAG_LEVELS).root } } as unknown as ControlAssessment),
-      () => assertControlAssessmentIntegrity({ ...record, results: [...record.results, sharedDag(DIGESTED_DAG_LEVELS).root] } as unknown as ControlAssessment),
+      [() => assertControlAssessmentIntegrity({ ...record, request } as unknown as ControlAssessment), "CONTROL_ASSESSMENT_INTEGRITY"],
+      [() => assertControlAssessmentIntegrity({ ...record, results } as unknown as ControlAssessment), "CONTROL_ASSESSMENT_INTEGRITY"],
     ];
-    for (const run of runs) {
+    for (const [run, code] of runs) {
       const walk = boundedWork(run);
       expect(walk.calls).toBeLessThan(5000);
-      expectRefusedWith(walk.error, "CONTROL_INPUT_TOO_LARGE");
+      expectRefusedWith(walk.error, code);
     }
   });
 
@@ -789,14 +959,15 @@ describe("control guards bound the canonical size of digested data", () => {
   });
 
   it("bounds the total hashed across one call, not only each digest", () => {
-    // About 1 MiB of policy, digested once per out-of-scope control: each digest is far
-    // under the limit, but ten of them together are over it.
-    const over = exemptFixture(8, 1024 * 1024);
-    expect(canonicalByteLength(over.input.policy)).toBeLessThan(MAX_CANONICAL_BYTES / 4);
-    expectRefusal(() => evaluateControls(over.input), "CONTROL_INPUT_TOO_LARGE");
-    const under = exemptFixture(8, 512 * 1024);
+    // About 120 KB of policy, digested once per out-of-scope control: the input and each
+    // digest are far under their limits, but 82 policy digests together pass 8 MiB.
+    const over = exemptFixture(80, 120_000);
+    expect(canonicalByteLength(over.input.policy)).toBeLessThan(MAX_RECORD_BYTES / 4);
+    expect(recordSize(over.input)).toBeLessThan(MAX_RECORD_BYTES);
+    expectTooLarge(failureOf(() => evaluateControls(over.input)));
+    const under = exemptFixture(80, 60_000);
     const results = evaluateControls(under.input).results;
-    expect(results.filter(r => r.disposition === "not_applicable")).toHaveLength(9);
+    expect(results.filter(r => r.disposition === "not_applicable")).toHaveLength(81);
   });
 
   it("refuses when a shared prototype defines toJSON, since sizes could not be exact", () => {
@@ -820,38 +991,26 @@ describe("control guards bound the canonical size of digested data", () => {
   });
 
   it("accepts exactly the limit summed over every digest of an evaluation and refuses one byte more", () => {
-    // One applicable control: the rule is digested once, then the input digest once.
-    const sized = (noteBytes: number) => {
-      const s = fixture();
-      const evidence = s.input.evidence.filter(item => item.id.startsWith("met-"));
-      Object.assign(s.observation("met-scope").observation, { notes: "n".repeat(noteBytes) });
-      const input = { ...s.input, request: { ...s.input.request, controls: [s.controls.met] }, criterionIds: ["met"], evidence,
-        approvals: [] as ControlApproval[] };
-      const rule = defined(input.policy.rulesets[0], "policy rule");
-      const total = (canonicalBytes(rule) ?? 0) + (canonicalBytes({ policy: input.policy, request: input.request,
-        evidence: [...evidence].sort((a, b) => a.id.localeCompare(b.id)), approvals: [] }) ?? 0);
-      return { input, total };
-    };
-    const base = sized(0).total;
-    const atLimit = sized(MAX_CANONICAL_BYTES - base);
+    const base = digestSized(0).total;
+    const atLimit = digestSized(MAX_CANONICAL_BYTES - base);
     expect(atLimit.total).toBe(MAX_CANONICAL_BYTES);
-    expect(evaluateControls(atLimit.input).results[0]?.disposition).toBe("met");
-    const overLimit = sized(MAX_CANONICAL_BYTES - base + 1);
+    // The input itself is within the record limits, so only the digest budget can refuse it.
+    const overLimit = digestSized(MAX_CANONICAL_BYTES - base + 1);
     expect(overLimit.total).toBe(MAX_CANONICAL_BYTES + 1);
-    expectRefusal(() => evaluateControls(overLimit.input), "CONTROL_INPUT_TOO_LARGE");
+    expect(recordSize(overLimit.input)).toBeLessThan(MAX_RECORD_BYTES);
+    expect(snapshotMeasure(overLimit.input).values).toBeLessThan(MAX_VALUES);
+    expect(evaluateControls(atLimit.input).results.filter(r => r.disposition === "not_applicable")).toHaveLength(81);
+    expectTooLarge(failureOf(() => evaluateControls(overLimit.input)));
   });
 
-  it("accepts exactly the limit summed over both integrity digests and refuses one byte more", () => {
-    // The body is digested, then the request inside it again.
-    const sized = (total: number): ControlAssessment => {
+  it("accepts an assessment record at the record limit and refuses one byte more", () => {
+    const sized = (size: number): ControlAssessment => grownTo(size, (n) => {
       const { digest: _digest, ...body } = assess();
-      const base = (canonicalBytes({ ...body, notes: "" }) ?? 0) + (canonicalBytes(body.request) ?? 0);
-      const grown = { ...body, notes: "n".repeat(total - base) };
-      expect((canonicalBytes(grown) ?? 0) + (canonicalBytes(grown.request) ?? 0)).toBe(total);
-      return { ...grown, digest: controlDigest(grown) };
-    };
-    expect(() => assertControlAssessmentIntegrity(sized(MAX_CANONICAL_BYTES))).not.toThrow();
-    expectRefusal(() => assertControlAssessmentIntegrity(sized(MAX_CANONICAL_BYTES + 1)), "CONTROL_INPUT_TOO_LARGE");
+      const grown = { ...body, notes: "n".repeat(n) };
+      return { ...grown, digest: controlDigest(grown) } as ControlAssessment;
+    });
+    expect(() => assertControlAssessmentIntegrity(sized(MAX_RECORD_BYTES))).not.toThrow();
+    expectRefusal(() => assertControlAssessmentIntegrity(sized(MAX_RECORD_BYTES + 1)), "CONTROL_ASSESSMENT_INTEGRITY");
   });
 
   it("returns results that do not alias the caller's input", () => {
@@ -885,13 +1044,28 @@ describe("control guards bound the canonical size of digested data", () => {
     expect({ ...met.scope }).toEqual(fixture().controls.met.scope);
   });
 
-  it("still accepts a 60-level shared DAG in the writer's data, which is never digested", () => {
+  it("bounds the writer's policy and actor at the record limit, as the snapshot did", () => {
     const { input } = fixture();
     const granted = defined(input.policy.reviewers[0], "policy reviewer");
-    const policy = { ...input.policy, extra: sharedDag(60).root };
-    const actor = { ...granted, extra: sharedDag(60).root } as ControlActor;
-    const walk = boundedWork(() => assertControlWriter(policy, input.organizationId, actor));
-    expect(walk.error).toBeUndefined();
+    const policyOf = (size: number) => grownTo(size, (n) => ({ ...input.policy, notes: "p".repeat(n) }));
+    const actorOf = (size: number) => grownTo(size, (n) => ({ ...granted, notes: "a".repeat(n) }) as ControlActor);
+    expect(() => assertControlWriter(policyOf(MAX_RECORD_BYTES), input.organizationId, granted)).not.toThrow();
+    expectRefusal(() => assertControlWriter(policyOf(MAX_RECORD_BYTES + 1), input.organizationId, granted), "CONTROL_REVIEWER_UNAUTHORIZED");
+    expect(() => assertControlWriter(input.policy, input.organizationId, actorOf(MAX_RECORD_BYTES))).not.toThrow();
+    expectRefusal(() => assertControlWriter(input.policy, input.organizationId, actorOf(MAX_RECORD_BYTES + 1)), "CONTROL_REVIEWER_UNAUTHORIZED");
+    // The refusal carries the writer's own status, not the digest budget's 413.
+    const failure = failureOf(() => assertControlWriter(input.policy, input.organizationId, actorOf(MAX_RECORD_BYTES + 1)));
+    expect(failure instanceof ControlAssessmentError && failure.statusCode).toBe(403);
+  });
+
+  it("bounds the evaluation input at the record limit, as the snapshot did", () => {
+    const inputOf = (size: number) => grownTo(size, (n) => {
+      const s = fixture();
+      Object.assign(s.observation("met-scope").observation, { notes: "n".repeat(n) });
+      return s.input;
+    });
+    expect(evaluateControls(inputOf(MAX_RECORD_BYTES)).results).toHaveLength(5);
+    expectRefusal(() => evaluateControls(inputOf(MAX_RECORD_BYTES + 1)), "CONTROL_INVALID_INPUT");
   });
 });
 
@@ -922,29 +1096,18 @@ describe("control guards bound the walk and refuse values a digest cannot tell a
   });
 
   it("accepts an object or array at the entry limit and refuses one entry more", () => {
+    // Own keys are counted as the snapshot counted them: an array's length key is one of them.
     expect(isPlainDataTree(entries(MAX_ENTRIES))).toBe(true);
     expect(isPlainDataTree(entries(MAX_ENTRIES + 1))).toBe(false);
-    expect(isPlainDataTree(new Array<number>(MAX_ENTRIES).fill(0))).toBe(true);
-    expect(isPlainDataTree(new Array<number>(MAX_ENTRIES + 1).fill(0))).toBe(false);
+    expect(isPlainDataTree(new Array<number>(MAX_ENTRIES - 1).fill(0))).toBe(true);
+    expect(isPlainDataTree(new Array<number>(MAX_ENTRIES).fill(0))).toBe(false);
     expect(writerRefuses(entries(MAX_ENTRIES))).not.toThrow();
     expectRefusal(writerRefuses(entries(MAX_ENTRIES + 1)), "CONTROL_REVIEWER_UNAUTHORIZED");
+    expect(writerRefuses(new Array<number>(MAX_ENTRIES - 1).fill(0))).not.toThrow();
+    expectRefusal(writerRefuses(new Array<number>(MAX_ENTRIES).fill(0)), "CONTROL_REVIEWER_UNAUTHORIZED");
   });
 
-  it("accepts exactly the value budget and refuses one value more", () => {
-    // 1 root + 20 arrays + 20 * 9,998 elements + `extra` numbers at the root.
-    const wide = (extra: number): Record<string, unknown> => {
-      const root: Record<string, unknown> = {};
-      for (let i = 0; i < 20; i += 1) root[`a${i}`] = new Array<number>(9_998).fill(0);
-      for (let i = 0; i < extra; i += 1) root[`n${i}`] = i;
-      return root;
-    };
-    expect(1 + 20 + 20 * 9_998 + 19).toBe(MAX_VALUES);
-    expect(isPlainDataTree(wide(19))).toBe(true);
-    expect(isPlainDataTree(wide(20))).toBe(false);
-    expectRefusal(writerRefuses(wide(20)), "CONTROL_REVIEWER_UNAUTHORIZED");
-  });
-
-  it("refuses NaN and the infinities, which digest as null, and keeps explicit undefined", () => {
+  it("refuses NaN and the infinities, which digest as null, and explicit undefined", () => {
     for (const number of [NaN, Infinity, -Infinity]) {
       expect(isPlainDataTree({ value: number })).toBe(false);
       expectRefusal(writerRefuses(number), "CONTROL_REVIEWER_UNAUTHORIZED");
@@ -952,13 +1115,13 @@ describe("control guards bound the walk and refuse values a digest cannot tell a
       Object.assign(s.observation("met-scope").observation, { score: number });
       expectRefusal(() => evaluateControls(s.input), "CONTROL_INVALID_INPUT");
     }
-    expect(isPlainDataTree({ value: undefined })).toBe(true);
+    expect(isPlainDataTree({ value: undefined })).toBe(false);
     expect(isPlainDataTree({ value: -0, small: 5e-324, large: Number.MAX_VALUE })).toBe(true);
   });
 });
 
 describe("control guards refuse undefined array elements and walk the policy once", () => {
-  it("refuses undefined array elements, which digest as null, and keeps undefined members", () => {
+  it("refuses undefined array elements and undefined members alike, as the snapshot did", () => {
     for (const list of [[undefined], [1, undefined]]) {
       expect(isPlainDataTree(list)).toBe(false);
       const { input } = fixture();
@@ -974,10 +1137,14 @@ describe("control guards refuse undefined array elements and walk the policy onc
       expectRefusal(() => assertControlAssessmentIntegrity(reseal({ ...record, request, requestDigest: controlDigest(request) })),
         "CONTROL_ASSESSMENT_INTEGRITY");
     }
-    expect(isPlainDataTree({ a: undefined })).toBe(true);
+    expect(isPlainDataTree({ a: undefined })).toBe(false);
+    expect(isPlainDataTree({ a: null })).toBe(true);
     const s = fixture();
     Object.assign(s.observation("met-scope").observation, { note: undefined });
-    expect(evaluateControls(s.input).inputDigest).toBe(evaluateControls(fixture().input).inputDigest);
+    expectRefusal(() => evaluateControls(s.input), "CONTROL_INVALID_INPUT");
+    const control = fixture();
+    Object.assign(control.observation("met-scope").observation, { note: null });
+    expect(evaluateControls(control.input).results).toHaveLength(5);
   });
 
   it("walks the policy once per evaluation, not once per out-of-scope control", () => {
@@ -1269,26 +1436,30 @@ describe("control canonical size counts escaped bytes without building text", ()
     expect(shared("x".repeat(49))).toBe("Control data exceeds the canonical size limit");
   });
 
-  it("refuses an evaluation whose one string escapes past the limit, with 413", () => {
+  it("refuses an evaluation whose one string escapes past the record limit, and accepts it unescaped", () => {
     const s = fixture();
-    // Each quote escapes to two bytes, so this is just over the limit only once escaped.
-    Object.assign(s.observation("met-scope").observation, { note: '"'.repeat(MAX_CANONICAL_BYTES / 2 + 1) });
-    expectTooLarge(failureOf(() => evaluateControls(s.input)));
+    // Each quote escapes to two bytes, so this string alone is over the record limit only once escaped.
+    Object.assign(s.observation("met-scope").observation, { note: '"'.repeat(MAX_RECORD_BYTES / 2 + 1) });
+    expectRefusal(() => evaluateControls(s.input), "CONTROL_INVALID_INPUT");
     const control = fixture();
-    Object.assign(control.observation("met-scope").observation, { note: "n".repeat(MAX_CANONICAL_BYTES / 2 + 1) });
+    Object.assign(control.observation("met-scope").observation, { note: "n".repeat(MAX_RECORD_BYTES / 2 + 1) });
     expect(evaluateControls(control.input).results).toHaveLength(5);
   });
 });
 
 describe("control guard limits and checks, each isolated", () => {
   it("pins the walk and size limits as literals", () => {
-    expect(MAX_DEPTH).toBe(64);
+    expect(MAX_DEPTH).toBe(32);
     expect(MAX_CANONICAL_BYTES).toBe(8 * 1024 * 1024);
     expect(MAX_ENTRIES).toBe(10_000);
     expect(MAX_VALUES).toBe(200_000);
-    // The root is at depth 0, so nested(62) under it puts its innermost object at depth 63.
-    expect(isPlainDataTree({ extra: nested(62) })).toBe(true);
-    expect(isPlainDataTree({ extra: nested(63) })).toBe(false);
+    expect(MAX_RECORD_BYTES).toBe(1_000_000);
+    // The root is at depth 0, so nested(31) under it puts its innermost object at depth 32.
+    expect(isPlainDataTree({ extra: nested(31) })).toBe(true);
+    expect(isPlainDataTree({ extra: nested(32) })).toBe(false);
+    // {"":"..."}: braces, the empty key, its colon and the string's quotes are 7 of the bytes.
+    expect(isPlainDataTree({ "": "x".repeat(1_000_000 - 2 - 5) })).toBe(true);
+    expect(isPlainDataTree({ "": "x".repeat(1_000_000 - 2 - 4) })).toBe(false);
     expect(canonicalBudget()("x".repeat(8 * 1024 * 1024 - 2))).toBeUndefined();
     expect(canonicalBudget()("x".repeat(8 * 1024 * 1024 - 1))).toBe("Control data exceeds the canonical size limit");
   });
@@ -1343,31 +1514,126 @@ describe("control guard limits and checks, each isolated", () => {
   });
 
   it("charges the exemption binding digest, exactly at the limit and one byte over", () => {
-    // One out-of-scope control: the rule, the binding body, the approval and the policy are
-    // each digested once, then the input digest once.
-    const sized = (noteBytes: number) => {
-      const s = fixture();
-      const outside = s.controls.outside;
-      Object.assign(s.observation("outside-scope").observation, { notes: "n".repeat(noteBytes) });
-      const evidence = s.input.evidence.filter(item => item.id === "outside-scope");
-      const input = { ...s.input, request: { ...s.input.request, controls: [outside] }, criterionIds: ["outside"], evidence };
-      const rule = defined(input.policy.rulesets[0], "policy rule");
-      const binding = { criterionId: outside.criterionId, ruleset: outside.ruleset, scope: outside.scope,
-        proposedDisposition: "not_applicable", reason: outside.applicabilityReason };
-      const bindingBytes = defined(canonicalBytes(binding), "binding bytes");
-      const total = defined(canonicalBytes(rule), "rule bytes") + bindingBytes + defined(canonicalBytes(s.approval), "approval bytes")
-        + defined(canonicalBytes(input.policy), "policy bytes")
-        + defined(canonicalBytes({ policy: input.policy, request: input.request, evidence, approvals: [s.approval] }), "input bytes");
-      return { input, total, bindingBytes };
-    };
-    const base = sized(0).total;
-    const atLimit = sized(MAX_CANONICAL_BYTES - base);
+    // 81 out-of-scope controls: each digests its rule, its binding body, its approval and the
+    // policy, then the input is digested once.
+    const base = digestSized(0).total;
+    const atLimit = digestSized(MAX_CANONICAL_BYTES - base);
     expect(atLimit.total).toBe(MAX_CANONICAL_BYTES);
-    expect(evaluateControls(atLimit.input).results[0]?.disposition).toBe("not_applicable");
-    const overLimit = sized(MAX_CANONICAL_BYTES - base + 1);
+    expect(evaluateControls(atLimit.input).results.filter(r => r.disposition === "not_applicable")).toHaveLength(81);
+    const overLimit = digestSized(MAX_CANONICAL_BYTES - base + 1);
     expect(overLimit.total).toBe(MAX_CANONICAL_BYTES + 1);
-    // Without the binding's charge the total would fit, so only that charge can refuse it.
-    expect(overLimit.total - overLimit.bindingBytes).toBeLessThan(MAX_CANONICAL_BYTES);
+    // Without the binding bodies' charge the total would fit, so only that charge can refuse it.
+    expect(overLimit.total - overLimit.bindings).toBeLessThan(MAX_CANONICAL_BYTES);
     expectTooLarge(failureOf(() => evaluateControls(overLimit.input)));
+  });
+});
+
+describe("control guards hold without the realm's iterators and refuse functions anywhere", () => {
+  // Replaces Array.prototype[Symbol.iterator] with an empty iterator for the duration of `run`.
+  function withEmptyIterator(run: () => unknown): unknown {
+    const original = Object.getOwnPropertyDescriptor(Array.prototype, Symbol.iterator);
+    Object.defineProperty(Array.prototype, Symbol.iterator, {
+      value: () => ({ next: () => ({ done: true, value: undefined }) }), configurable: true, writable: true });
+    try {
+      return failureOf(run);
+    } finally {
+      if (original) Object.defineProperty(Array.prototype, Symbol.iterator, original);
+    }
+  }
+
+  it("still refuses an actor carrying a bigint or symbol when array iteration yields nothing", () => {
+    const { input } = fixture();
+    const granted = defined(input.policy.reviewers[0], "policy reviewer");
+    for (const extra of [1n, Symbol("extra")] as unknown[]) {
+      const actor = { ...granted, extra } as ControlActor;
+      expectRefusedWith(withEmptyIterator(() => assertControlWriter(input.policy, input.organizationId, actor)),
+        "CONTROL_REVIEWER_UNAUTHORIZED");
+    }
+    // Control: unpatched, the sibling without the extra member is accepted.
+    expect(failureOf(() => assertControlWriter(input.policy, input.organizationId, { ...granted }))).toBeUndefined();
+  });
+
+  it("refuses a function with no own keys and a plain prototype, as a member or as the actor", () => {
+    const { input } = fixture();
+    const granted = defined(input.policy.reviewers[0], "policy reviewer");
+    const bare = (): boolean => true;
+    Reflect.deleteProperty(bare, "name");
+    Reflect.deleteProperty(bare, "length");
+    Object.setPrototypeOf(bare, Object.prototype);
+    expect(Reflect.ownKeys(bare)).toEqual([]);
+    expect(isPlainDataTree({ extra: bare })).toBe(false);
+    expectRefusal(() => assertControlWriter(input.policy, input.organizationId, { ...granted, extra: bare } as ControlActor),
+      "CONTROL_REVIEWER_UNAUTHORIZED");
+    expectRefusal(() => assertControlWriter(input.policy, input.organizationId, bare as unknown as ControlActor),
+      "CONTROL_REVIEWER_UNAUTHORIZED");
+    // Control: a plain record with no own keys in the same place is accepted.
+    expect(() => assertControlWriter(input.policy, input.organizationId, { ...granted, extra: {} } as ControlActor)).not.toThrow();
+  });
+});
+
+describe("control guards read each decision field as an own property, whatever a prototype supplies", () => {
+  function whilePolluted(key: string, value: unknown, run: () => unknown): { failure: unknown; result: unknown } {
+    Object.defineProperty(Object.prototype, key, { get: () => value, configurable: true });
+    let result: unknown;
+    try {
+      const failure = failureOf(() => { result = run(); });
+      return { failure, result };
+    } finally {
+      Reflect.deleteProperty(Object.prototype, key);
+    }
+  }
+
+  it("refuses a sealed reviewer decision whose reviewer id only a prototype getter supplies", () => {
+    const record = assess();
+    expect(() => assertControlAssessmentIntegrity(record)).not.toThrow();
+    const results = record.results.map(result => {
+      const decision = result.applicability.reviewerDecision;
+      return decision === undefined ? result
+        : { ...result, applicability: { ...result.applicability, reviewerDecision: { ...decision, reviewer: { kind: decision.reviewer.kind } } } };
+    });
+    const spoof = reseal({ ...record, results } as unknown as ControlAssessment);
+    const { failure } = whilePolluted("id", "reviewer-synthetic", () => assertControlAssessmentIntegrity(spoof));
+    expectRefusedWith(failure, "CONTROL_ASSESSMENT_INTEGRITY");
+  });
+
+  it("does not take scope evidence details from a prototype getter", () => {
+    const s = fixture();
+    const details = s.observation("met-scope").observation.details as Record<string, unknown>;
+    const systemId = details.systemId;
+    delete details.systemId;
+    const { failure, result } = whilePolluted("systemId", systemId, () => evaluateControls(s.input));
+    expect(failure).toBeUndefined();
+    expect((result as ReturnType<typeof evaluateControls>).results[0]?.disposition).toBe("unable_to_determine");
+    // Control: the same details with their own systemId, no pollution.
+    details.systemId = systemId;
+    expect(evaluateControls(s.input).results[0]?.disposition).toBe("met");
+  });
+
+  it.each(["expiresAt", "resolvedAt"] as const)("refuses an approval whose %s only a prototype getter supplies", (key) => {
+    const s = fixture();
+    expect(evaluateControls(s.input).results[3]?.disposition).toBe("not_applicable");
+    const value = s.approval[key];
+    delete (s.approval as Partial<ControlApproval>)[key];
+    const { failure } = whilePolluted(key, value, () => evaluateControls(s.input));
+    expectRefusedWith(failure, "CONTROL_APPROVAL_NOT_EFFECTIVE");
+  });
+});
+
+describe("control canonical size counts each array element and record member exactly", () => {
+  it("matches the canonical text for mixed arrays and records, and is exact at its own limit", () => {
+    const values: unknown[] = [
+      ["a", { b: "c", u: undefined, d: [1, "e"] }, undefined, "é\"", [], {}, "last"],
+      { s: "x", n: { m: ["y", undefined, { z: "w" }] }, u: undefined, e: [], t: "é\"" },
+      [{ a: undefined }, [undefined], "tail"],
+      { first: undefined, nested: { deep: [[], {}, "v"] }, "k\"é": "end" },
+    ];
+    for (const value of values) {
+      const exact = Buffer.byteLength(JSON.stringify(value), "utf8");
+      expect(canonicalByteLength(value)).toBe(exact);
+      expect(canonicalByteLength(value, exact)).toBe(exact);
+      expect(canonicalByteLength(value, exact - 1)).toBe(exact);
+    }
+    expect(canonicalByteLength(values[0])).toBe(52);
+    expect(canonicalByteLength(values[1])).toBe(58);
   });
 });

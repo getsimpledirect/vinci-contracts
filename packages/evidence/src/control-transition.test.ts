@@ -11,7 +11,7 @@ import {
   type ControlReassessmentReceipt,
 } from "./index.ts";
 import { Buffer } from "node:buffer";
-import { canonicalByteLength, MAX_CANONICAL_BYTES } from "./control-canonical-size.ts";
+import { MAX_RECORD_BYTES } from "./control-plain.ts";
 
 function failureOf(run: () => unknown): unknown {
   try {
@@ -57,6 +57,7 @@ function countingCalls(target: object, key: string, run: () => unknown,
 }
 
 // controlDigest is the only caller that passes JSON.stringify a replacer function.
+// (snapshotMeasure below passes one too, but only outside any counting window.)
 const isCanonicalText = (args: unknown[]): boolean => typeof args[1] === "function";
 
 const request = { proposalId: "proposal-synthetic", idempotencyKey: "transition-synthetic" };
@@ -74,6 +75,28 @@ function receipt(): ControlReassessmentReceipt {
 
 function reseal({ digest: _digest, ...body }: ControlReassessmentReceipt): ControlReassessmentReceipt {
   return { ...body, digest: controlDigest(body) };
+}
+
+// The larger of the two sizes the snapshot measured while serializing `value`: a running
+// count charging each string its length plus 2, every other value 1 and each non-empty
+// key its length plus 3, and the UTF-8 length of the JSON text. It refused either one
+// above MAX_RECORD_BYTES.
+function recordSize(value: unknown): number {
+  let lower = 0;
+  const text = JSON.stringify(value, (key: string, entry: unknown) => {
+    lower += typeof entry === "string" ? entry.length + 2 : 1;
+    if (key.length > 0) lower += key.length + 3;
+    return entry;
+  }) as string | undefined;
+  return Math.max(lower, text === undefined ? 0 : Buffer.byteLength(text, "utf8"));
+}
+
+// `make(n)` grows one ASCII string by n characters, which adds n to both measures; the
+// result measures exactly `size`.
+function grownTo<T>(size: number, make: (n: number) => T): T {
+  const grown = make(size - recordSize(make(0)));
+  expect(recordSize(grown)).toBe(size);
+  return grown;
 }
 
 describe("control transition apply request", () => {
@@ -242,41 +265,41 @@ describe("control transition guards walk shared data once", () => {
   });
 });
 
-describe("control reassessment receipt canonical size", () => {
-  // A sealed receipt whose body's canonical text is exactly `bytes` UTF-8 bytes,
-  // grown through one long caseId (ASCII, so one byte per character).
-  function receiptOfSize(bytes: number): ControlReassessmentReceipt {
-    const { digest: _digest, ...body } = receipt();
-    const base = Buffer.byteLength(controlCanonical({ ...body, caseId: "" }), "utf8");
-    const sized = { ...body, caseId: "c".repeat(bytes - base) };
-    expect(Buffer.byteLength(controlCanonical(sized), "utf8")).toBe(bytes);
-    expect(canonicalByteLength(sized)).toBe(bytes);
-    return reseal({ ...sized, digest: "0".repeat(64) });
+describe("control reassessment receipt size", () => {
+  // A sealed receipt measuring exactly `size`, grown through one long caseId (ASCII, so
+  // one byte per character).
+  function receiptOfSize(size: number): ControlReassessmentReceipt {
+    return grownTo(size, (n) => reseal({ ...receipt(), caseId: "c".repeat(n) }));
   }
 
-  it("accepts a receipt at the size limit and refuses one byte over it", () => {
-    expect(() => assertControlReassessmentReceipt(receiptOfSize(MAX_CANONICAL_BYTES - 1))).not.toThrow();
-    expect(() => assertControlReassessmentReceipt(receiptOfSize(MAX_CANONICAL_BYTES))).not.toThrow();
-    const over = receiptOfSize(MAX_CANONICAL_BYTES + 1);
-    expectTooLarge(failureOf(() => assertControlReassessmentReceipt(over)));
+  it("accepts a receipt at the record limit and refuses one byte over it, with the receipt code", () => {
+    expect(() => assertControlReassessmentReceipt(receiptOfSize(MAX_RECORD_BYTES - 1))).not.toThrow();
+    expect(() => assertControlReassessmentReceipt(receiptOfSize(MAX_RECORD_BYTES))).not.toThrow();
+    const failure = failureOf(() => assertControlReassessmentReceipt(receiptOfSize(MAX_RECORD_BYTES + 1)));
+    expectRefusedWith(failure, "TRANSITION_RECEIPT_INTEGRITY");
+    expect(failure instanceof ControlAssessmentError && failure.statusCode).toBe(400);
   });
 
   it("computes no digest over a receipt past the limit, and one within it", () => {
-    const over = receiptOfSize(MAX_CANONICAL_BYTES + 1);
+    // Both fixtures are built (and so digested) before the count starts.
+    const over = receiptOfSize(MAX_RECORD_BYTES + 1);
+    const ok = receipt();
     const refused = countingCalls(JSON, "stringify", () => assertControlReassessmentReceipt(over), isCanonicalText);
-    expectTooLarge(refused.failure);
+    expectRefusedWith(refused.failure, "TRANSITION_RECEIPT_INTEGRITY");
     expect(refused.calls).toBe(0);
     // Control: a receipt within the limit is digested once, so the count does observe a digest.
-    const accepted = countingCalls(JSON, "stringify", () => assertControlReassessmentReceipt(receipt()), isCanonicalText);
+    const accepted = countingCalls(JSON, "stringify", () => assertControlReassessmentReceipt(ok), isCanonicalText);
     expect(accepted.failure).toBeUndefined();
     expect(accepted.calls).toBe(1);
   });
 
-  it("refuses a receipt whose one string escapes past the limit, with 413", () => {
+  it("refuses a receipt whose one string escapes past the limit, and accepts it unescaped", () => {
     const { digest: _digest, ...body } = receipt();
     // Each quote escapes to two bytes, so this caseId alone is over the limit only once escaped.
-    const sized = { ...body, caseId: '"'.repeat(MAX_CANONICAL_BYTES / 2 + 1) };
-    expectTooLarge(failureOf(() => assertControlReassessmentReceipt({ ...sized, digest: "0".repeat(64) })));
+    const escaped = { ...body, caseId: '"'.repeat(MAX_RECORD_BYTES / 2 + 1), digest: "0".repeat(64) };
+    expectRefusal(() => assertControlReassessmentReceipt(escaped), "TRANSITION_RECEIPT_INTEGRITY");
+    const plain = reseal({ ...body, caseId: "c".repeat(MAX_RECORD_BYTES / 2 + 1), digest: "0".repeat(64) });
+    expect(() => assertControlReassessmentReceipt(plain)).not.toThrow();
   });
 
   it("still refuses a wrong digest on a receipt within the limit with the receipt code", () => {
@@ -287,29 +310,30 @@ describe("control reassessment receipt canonical size", () => {
   it("refuses when a shared prototype defines toJSON, since sizes could not be exact", () => {
     for (const prototype of [Object.prototype, Array.prototype]) {
       const valid = receipt();
-      let failure: unknown;
+      let refused: { calls: number; failure: unknown } = { calls: -1, failure: undefined };
       Object.defineProperty(prototype, "toJSON", { value: () => "spoof", configurable: true, writable: true });
       try {
-        assertControlReassessmentReceipt(valid);
-      } catch (error) {
-        failure = error;
+        refused = countingCalls(JSON, "stringify", () => assertControlReassessmentReceipt(valid), isCanonicalText);
       } finally {
         Reflect.deleteProperty(prototype, "toJSON");
       }
-      expect(failure).toBeInstanceOf(ControlAssessmentError);
-      expect(failure instanceof ControlAssessmentError && failure.code).toBe("CONTROL_INPUT_TOO_LARGE");
+      // Refused by the size budget, with its 413, before any digest is computed.
+      expectTooLarge(refused.failure);
+      expect(refused.calls).toBe(0);
+      expect(() => assertControlReassessmentReceipt(valid)).not.toThrow();
     }
   });
 
   it("walks shared data in a receipt once, then refuses it by its closed key set before any digest", () => {
     let root: Record<string, unknown> = {};
-    for (let i = 0; i < 60; i += 1) root = { a: root, b: root };
+    for (let i = 0; i < 10; i += 1) root = { a: root, b: root };
     const value = { ...receipt(), extra: root } as unknown as ControlReassessmentReceipt;
-    // The walk reflects once on each of the 63 distinct objects (the receipt, its approver
-    // and the 61 of the DAG), not once per each of the 2^60 paths.
+    // The walk reflects once on each of the 13 distinct objects (the receipt, its approver
+    // and the 11 of the DAG), not once per each of the 2^10 paths; written out, the DAG is
+    // within the record limits, so the walk passes it.
     const walked = countingCalls(Reflect, "ownKeys", () => assertControlReassessmentReceipt(value));
     expectRefusedWith(walked.failure, "TRANSITION_RECEIPT_INTEGRITY");
-    expect(walked.calls).toBe(63);
+    expect(walked.calls).toBe(13);
     const digested = countingCalls(JSON, "stringify", () => assertControlReassessmentReceipt(value), isCanonicalText);
     expectRefusedWith(digested.failure, "TRANSITION_RECEIPT_INTEGRITY");
     expect(digested.calls).toBe(0);
@@ -371,5 +395,31 @@ describe("control transition guards refuse boxed primitives, extra approver keys
       // Control: with reflection restored, the same call is accepted.
       expect(failureOf(run)).toBeUndefined();
     }
+  });
+});
+
+describe("control transition apply request size and own fields", () => {
+  it("accepts a request at the record limit and refuses one byte over it, as the snapshot did", () => {
+    const sized = (size: number) => grownTo(size, (n) => ({ proposalId: `p${"x".repeat(n)}`, idempotencyKey: "k" }));
+    expect(() => assertControlTransitionApplyRequest(sized(MAX_RECORD_BYTES))).not.toThrow();
+    expectRefusal(() => assertControlTransitionApplyRequest(sized(MAX_RECORD_BYTES + 1)), "TRANSITION_INVALID_REQUEST");
+    expectRefusal(() => assertControlTransitionApplyRequest({ proposalId: "x".repeat(1_000_001), idempotencyKey: "k" }),
+      "TRANSITION_INVALID_REQUEST");
+  });
+
+  it.each(["proposalId", "idempotencyKey"] as const)("refuses a request whose %s only a prototype getter supplies", (key) => {
+    const partial: Record<string, unknown> = { ...request };
+    const value = partial[key];
+    delete partial[key];
+    Object.defineProperty(Object.prototype, key, { get: () => value, configurable: true });
+    let failure: unknown;
+    try {
+      failure = failureOf(() => assertControlTransitionApplyRequest(partial));
+    } finally {
+      Reflect.deleteProperty(Object.prototype, key);
+    }
+    expectRefusedWith(failure, "TRANSITION_INVALID_REQUEST");
+    // Control: the same request with its own field, no pollution, is accepted.
+    expect(failureOf(() => assertControlTransitionApplyRequest({ ...request }))).toBeUndefined();
   });
 });

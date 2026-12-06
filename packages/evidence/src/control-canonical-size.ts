@@ -73,8 +73,10 @@ export function canonicalByteLength(value: unknown, limit = MAX_CANONICAL_BYTES,
   } else {
     const record = value as Record<string, unknown>;
     let members = 0;
-    for (const key of Object.keys(record)) {
-      if (total > limit) break;
+    const keys = Object.keys(record);
+    // By index, never by iterator: a patched Array.prototype[Symbol.iterator] cannot skip a member.
+    for (let index = 0; index < keys.length && total <= limit; index += 1) {
+      const key = keys[index] as string;
       const member = memberBytes(record[key], limit, limit - total, sizes);
       if (member === undefined) continue;
       total += (members > 0 ? 1 : 0) + escapedStringBytes(key, limit - total) + 1 + member;

@@ -75,7 +75,9 @@ const isActor = (value: unknown): value is ControlActor =>
 function fail(code: string, message: string, status = 400): never { throw new ControlAssessmentError(code, message, status); }
 // Proves the caller's own object is inert data and returns that same object, never a
 // serialized copy, so the guard decides on what the caller keeps and uses. The
-// inertness check runs first: it is the only one safe on a revoked Proxy.
+// inertness check runs first: it is the only one safe on a revoked Proxy. The walk also
+// applies the snapshot's depth, width, value and size limits, so data over any of them
+// is refused with this guard's own code, as the snapshot refused it.
 function ownDataOrFail(value: unknown, code: string, message: string, status = 400): Record<string, unknown> {
   if (!isPlainDataTree(value) || !isPlainObject(value)) fail(code, message, status);
   return value;

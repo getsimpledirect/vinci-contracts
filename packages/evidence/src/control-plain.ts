@@ -1,4 +1,5 @@
 import { types } from "node:util";
+import { escapedStringBytes } from "./control-canonical-size.ts";
 
 // Internal to the control guards; deliberately not re-exported from the package index.
 //
@@ -10,40 +11,52 @@ import { types } from "node:util";
 // data descriptor so that no getter or trap runs. After this returns true, ordinary
 // property reads on the same tree return those same values: nothing in the input can
 // execute in between.
+//
+// The limits are those of the serialize-and-parse snapshot this walk replaced, so the
+// walk never accepts data the snapshot refused; it refuses more (accessors, proxies,
+// prototypes, symbol and non-enumerable keys, sparse arrays) rather than dropping or
+// reshaping it.
 
-/** Deepest allowed object nesting: the root is at depth 0, and an object at this depth is refused. */
-export const MAX_DEPTH = 64;
-/** Most entries one object may carry: keys of a plain object, or elements of an array. */
+/** Deepest allowed object nesting: the root is at depth 0, and an object deeper than this is refused. */
+export const MAX_DEPTH = 32;
+/** Most own keys one object may carry; an array's own keys include its length. */
 export const MAX_ENTRIES = 10_000;
-/**
- * Most values one walk may visit, objects and leaves alike. A shared object counts at
- * every reference to it, though its subtree is walked only once.
- */
+/** Most values the walk may visit, objects and leaves alike, counted at every occurrence. */
 export const MAX_VALUES = 200_000;
+/**
+ * Most bytes of serialized data, under each of two measures the snapshot applied: the
+ * UTF-8 length of the JSON text, and a running count that charges each string its
+ * length plus 2, every other value 1, and each member or array element its key's
+ * length plus 3 (an array element's key is its index; an empty key is charged nothing).
+ */
+export const MAX_RECORD_BYTES = 1_000_000;
 const INDEX_KEY = /^(0|[1-9][0-9]*)$/u;
 
 /**
- * True only for an inert data tree: strings, finite numbers, booleans, null,
- * undefined, arrays and plain objects, at every nesting level. Refused anywhere in the tree:
+ * True only for an inert data tree: strings, finite numbers, booleans, null, arrays
+ * and plain objects, at every nesting level. Refused anywhere in the tree:
  * a Proxy, a typed array, DataView, ArrayBuffer or SharedArrayBuffer, a boxed
  * primitive, a module namespace object (each refused by its brand, whatever its
  * prototype), an own accessor property, an own "toJSON" or "__proto__" property, a
  * prototype other than Object.prototype or null (Array.prototype for arrays), a symbol
- * key, a non-enumerable key, a function, symbol or bigint value, NaN or an infinity, an
- * undefined array element (an undefined object member is accepted), a sparse
- * array or an array with any key other than its length and a canonical index below
- * that length, a cycle, nesting deeper than MAX_DEPTH, an object with more than
- * MAX_ENTRIES entries, and more than MAX_VALUES values visited in all.
+ * key, a non-enumerable key, a function, symbol, bigint or undefined value (as an
+ * array element or an object member alike), NaN or an infinity, a sparse array or an
+ * array with any key other than its length and a canonical index below that length,
+ * a cycle, an object deeper than MAX_DEPTH, an object with more than MAX_ENTRIES own
+ * keys, more than MAX_VALUES values in all, and more than MAX_RECORD_BYTES under
+ * either serialized-size measure.
  * A Proxy, live or revoked, is refused before any operation that could trap or
  * throw on it, so guards call this before any other operation on their input. Any
  * other throw from the reflection the walk uses (a module namespace binding not yet
  * initialized, for one) is a refusal too, never an error passed to the caller.
  * Work is linear in distinct objects and keys: an acyclic object reached again
- * through another parent is not walked twice.
+ * through another parent is not walked twice, but its values and sizes are counted
+ * again at every occurrence, exactly as if the data were written out as a tree.
+ * Caller-derived arrays are read by index, never through an iterator.
  */
 export function isPlainDataTree(value: unknown): boolean {
   try {
-    return height(value, 0, [], new Map(), { visited: 0 }) !== REFUSED;
+    return walk(value, 0, [], new Map(), { values: 0, lower: 0, bytes: 0 }) !== REFUSED;
   } catch {
     return false;
   }
@@ -63,18 +76,42 @@ export function ownField(record: unknown, key: string): unknown {
 const REFUSED = -2;
 const LEAF = -1;
 
+// Running totals for one walk, each counted at every occurrence of a value.
+interface Tally { values: number; lower: number; bytes: number }
+// A subtree that passed: the height of its object tree, and what it adds to each total.
+interface Proven extends Tally { height: number }
+
+const over = (tally: Tally): boolean =>
+  tally.values > MAX_VALUES || tally.lower > MAX_RECORD_BYTES || tally.bytes > MAX_RECORD_BYTES;
+
+// Charges one leaf: `lower` and `bytes` are its two sizes.
+function leaf(tally: Tally, lower: number, bytes: number): number {
+  tally.values += 1;
+  tally.lower += lower;
+  tally.bytes += bytes;
+  return over(tally) ? REFUSED : LEAF;
+}
+
 // The height of the object tree below `value` (0 for an object with no object
 // children, LEAF for a non-object), or REFUSED. `proven` maps each object whose whole
-// subtree already passed to that height, so a shared child is checked once.
-function height(value: unknown, depth: number, ancestors: object[], proven: Map<object, number>, budget: { visited: number }): number {
-  budget.visited += 1;
-  if (budget.visited > MAX_VALUES) return REFUSED;
-  if (value === null || value === undefined) return LEAF;
+// subtree already passed to its height and totals, so a shared child is checked once
+// and charged at every occurrence.
+function walk(value: unknown, depth: number, ancestors: object[], proven: Map<object, Proven>, tally: Tally): number {
+  if (value === null) return leaf(tally, 1, 4);
   const type = typeof value;
+  if (type === "boolean") return leaf(tally, 1, value ? 4 : 5);
   // NaN and the infinities serialize as null, so a digest could not tell them apart.
-  if (type === "number") return Number.isFinite(value) ? LEAF : REFUSED;
-  if (type === "string" || type === "boolean") return LEAF;
-  // One refusal per non-data kind; after these, typeof can only be "object".
+  if (type === "number") return Number.isFinite(value) ? leaf(tally, 1, JSON.stringify(value).length) : REFUSED;
+  if (type === "string") {
+    const text = value as string;
+    // The cheap measure first, so a string that cannot fit is never read.
+    if (leaf(tally, text.length + 2, 0) === REFUSED) return REFUSED;
+    tally.bytes += escapedStringBytes(text, MAX_RECORD_BYTES - tally.bytes);
+    return over(tally) ? REFUSED : LEAF;
+  }
+  // One refusal per non-data kind; after these, typeof can only be "object". An
+  // undefined member is refused as the snapshot refused it, not dropped.
+  if (type === "undefined") return REFUSED;
   if (type === "function") return REFUSED;
   if (type === "symbol") return REFUSED;
   if (type === "bigint") return REFUSED;
@@ -89,28 +126,44 @@ function height(value: unknown, depth: number, ancestors: object[], proven: Map<
     || types.isModuleNamespaceObject(object)) return REFUSED;
   // A repeat on the current path is a cycle, refused at once; the depth cap alone
   // would walk every path of a branching cycle down to MAX_DEPTH.
-  if (ancestors.includes(object)) return REFUSED;
+  for (let i = 0; i < ancestors.length; i += 1) if (ancestors[i] === object) return REFUSED;
   // A repeat off the current path is a shared child already proven plain. Its deepest
-  // object must still fit under the cap from here, exactly as a fresh walk would check.
+  // object must still fit under the cap from here, and its totals are charged again,
+  // exactly as a fresh walk would check and charge them.
   const known = proven.get(object);
-  if (known !== undefined) return depth + known < MAX_DEPTH ? known : REFUSED;
-  if (depth >= MAX_DEPTH) return REFUSED;
+  if (known !== undefined) {
+    if (depth + known.height > MAX_DEPTH) return REFUSED;
+    tally.values += known.values;
+    tally.lower += known.lower;
+    tally.bytes += known.bytes;
+    return over(tally) ? REFUSED : known.height;
+  }
+  if (depth > MAX_DEPTH) return REFUSED;
   const array = Array.isArray(object);
   const prototype = Object.getPrototypeOf(object);
   if (array ? prototype !== Array.prototype : prototype !== Object.prototype && prototype !== null) return REFUSED;
   const keys = Reflect.ownKeys(object);
-  // Width is capped before any child is collected; an array's own keys include length.
-  if (keys.length - (array ? 1 : 0) > MAX_ENTRIES) return REFUSED;
+  // Width is capped before any child is collected; an array's length key counts.
+  if (keys.length > MAX_ENTRIES) return REFUSED;
   let length = 0;
   if (array) {
     const lengthDescriptor = Object.getOwnPropertyDescriptor(object, "length");
     if (lengthDescriptor === undefined || typeof lengthDescriptor.value !== "number") return REFUSED;
     length = lengthDescriptor.value;
   }
+  const start: Tally = { values: tally.values, lower: tally.lower, bytes: tally.bytes };
+  const members = keys.length - (array ? 1 : 0);
+  // The object itself: brackets and the commas between its members.
+  tally.values += 1;
+  tally.lower += 1;
+  tally.bytes += 2 + (members > 0 ? members - 1 : 0);
+  if (over(tally)) return REFUSED;
   let elements = 0;
   const children: unknown[] = [];
-  for (const key of keys) {
-    if (typeof key === "symbol") return REFUSED;
+  // By index, never by iterator: a patched Array.prototype[Symbol.iterator] cannot skip a key.
+  for (let i = 0; i < keys.length; i += 1) {
+    const key = keys[i];
+    if (key === undefined || typeof key === "symbol") return REFUSED;
     if (key === "toJSON") return REFUSED;
     // An own "__proto__" (as JSON.parse creates it) is never legitimate control data.
     if (key === "__proto__") return REFUSED;
@@ -122,28 +175,33 @@ function height(value: unknown, depth: number, ancestors: object[], proven: Map<
       // An element only at a canonical index below the length (so below 2^32 - 1). Any
       // other key, such as "4294967295", is not an element and could hide a hole.
       if (!INDEX_KEY.test(key) || Number(key) >= length) return REFUSED;
-      // An undefined element serializes as null, so a digest could not tell them apart.
-      // (An undefined object member is accepted: it is dropped from the text instead.)
-      if (descriptor.value === undefined) return REFUSED;
       elements += 1;
+    } else {
+      // A member's quoted key and colon; an element is written without its index.
+      tally.bytes += escapedStringBytes(key, MAX_RECORD_BYTES - tally.bytes) + 1;
     }
-    children.push(descriptor.value);
+    // The snapshot charged every member and element its key's length plus 3, and an
+    // empty key nothing.
+    tally.lower += key.length > 0 ? key.length + 3 : 0;
+    if (over(tally)) return REFUSED;
+    children[children.length] = descriptor.value;
   }
   // A real array never holds an index key at or above its length, so exactly
   // `length` distinct index keys means it is dense from 0; fewer means a hole.
   if (array && elements !== length) return REFUSED;
   let tallest = LEAF;
-  ancestors.push(object);
+  ancestors[ancestors.length] = object;
   try {
-    for (const child of children) {
-      const below = height(child, depth + 1, ancestors, proven, budget);
+    for (let i = 0; i < children.length; i += 1) {
+      const below = walk(children[i], depth + 1, ancestors, proven, tally);
       if (below === REFUSED) return REFUSED;
       if (below > tallest) tallest = below;
     }
   } finally {
-    ancestors.pop();
+    ancestors.length -= 1;
   }
   // Recorded only after the whole subtree passed.
-  proven.set(object, tallest + 1);
-  return tallest + 1;
+  const height = tallest + 1;
+  proven.set(object, { height, values: tally.values - start.values, lower: tally.lower - start.lower, bytes: tally.bytes - start.bytes });
+  return height;
 }
