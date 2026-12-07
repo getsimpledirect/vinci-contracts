@@ -11,14 +11,18 @@ on:
     branches: [main]
 
 jobs:
-  gate:
+  gate-matrix:
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        node-version: [20, 22]
     steps:
       - uses: actions/checkout@v4
 
       - uses: actions/setup-node@v4
         with:
-          node-version: 20
+          node-version: ${{ matrix.node-version }}
           cache: npm
 
       # npm ci, not npm install: it installs from the lockfile exactly and fails
@@ -38,6 +42,24 @@ jobs:
           if [ -n "$(git status --porcelain)" ]; then
             echo "The gate modified tracked files or left artifacts behind:"
             git status --porcelain
+            exit 1
+          fi
+
+  # Branch protection requires the exact status check context "gate".
+  # A matrix directly on a job named `gate` reports "gate (20)" / "gate (22)"
+  # instead, so this aggregator keeps the required check name intact while
+  # gating on every matrix version.
+  gate:
+    runs-on: ubuntu-latest
+    needs: [gate-matrix]
+    if: always()
+    steps:
+      - name: Check gate matrix result
+        env:
+          MATRIX_RESULT: ${{ needs.gate-matrix.result }}
+        run: |
+          echo "gate-matrix result: $MATRIX_RESULT"
+          if [ "$MATRIX_RESULT" != "success" ]; then
             exit 1
           fi
 
