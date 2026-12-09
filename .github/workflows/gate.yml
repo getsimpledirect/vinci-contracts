@@ -11,8 +11,10 @@ on:
     branches: [main]
 
 jobs:
-  gate:
+  gate-node-20:
     runs-on: ubuntu-latest
+    outputs:
+      passed: ${{ steps.gate-passed.outputs.passed }}
     steps:
       - uses: actions/checkout@v4
 
@@ -38,6 +40,63 @@ jobs:
           if [ -n "$(git status --porcelain)" ]; then
             echo "The gate modified tracked files or left artifacts behind:"
             git status --porcelain
+            exit 1
+          fi
+
+      - name: Record Node 20 gate pass
+        id: gate-passed
+        run: echo "passed=true" >> "$GITHUB_OUTPUT"
+
+  gate-node-22:
+    runs-on: ubuntu-latest
+    outputs:
+      passed: ${{ steps.gate-passed.outputs.passed }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Install from the lockfile
+        run: npm ci
+
+      - name: Gate
+        run: npm run gate
+
+      - name: Working tree unchanged by the gate
+        run: |
+          if [ -n "$(git status --porcelain)" ]; then
+            echo "The gate modified tracked files or left artifacts behind:"
+            git status --porcelain
+            exit 1
+          fi
+
+      - name: Record Node 22 gate pass
+        id: gate-passed
+        run: echo "passed=true" >> "$GITHUB_OUTPUT"
+
+  # Branch protection requires the exact status check context "gate".
+  # Running Node 20 and Node 22 as separate jobs with explicit pass outputs
+  # ensures `gate` cannot pass if either version is cancelled before runner
+  # pickup or fails to complete its verification steps.
+  gate:
+    runs-on: ubuntu-latest
+    needs: [gate-node-20, gate-node-22]
+    if: always()
+    steps:
+      - name: Check Node 20 and Node 22 gate results
+        env:
+          NODE_20_RESULT: ${{ needs.gate-node-20.result }}
+          NODE_20_PASSED: ${{ needs.gate-node-20.outputs.passed }}
+          NODE_22_RESULT: ${{ needs.gate-node-22.result }}
+          NODE_22_PASSED: ${{ needs.gate-node-22.outputs.passed }}
+        run: |
+          echo "gate-node-20: result=$NODE_20_RESULT passed=$NODE_20_PASSED"
+          echo "gate-node-22: result=$NODE_22_RESULT passed=$NODE_22_PASSED"
+          if [ "$NODE_20_RESULT" != "success" ] || [ "$NODE_20_PASSED" != "true" ] || \
+             [ "$NODE_22_RESULT" != "success" ] || [ "$NODE_22_PASSED" != "true" ]; then
             exit 1
           fi
 
