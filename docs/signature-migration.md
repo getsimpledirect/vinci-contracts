@@ -1,7 +1,7 @@
 # Design: moving signatures and trust to post-quantum algorithms (PLAT-132)
 
-- Status: DRAFT, not reviewed. Design only: no key, signer, release or deployment changes.
-- Builds on: the policy and registry in `adr-crypto-agility.md` (PLAT-143, vinci-contracts #61 at 1cce0c8: reviewed, not merged, waiting for George's security acceptance). That file is not on main yet.
+- Status: reviewed; George's security acceptance is recorded on 2026-12-19 (item 79). Design only: no key, signer, release or deployment changes.
+- Builds on: the policy and registry in `adr-crypto-agility.md` (PLAT-143, vinci-contracts #61, merged as 38d479f on 2026-12-19).
 - Source read on 2026-12-19: vinci-contracts 6c605c1, vinci-platform 0e6a00f2, vinci-relay 00bc67b5, vinci-code-cli 706607a22. This is what the source says, not what is deployed.
 
 ## 1. What signs what today
