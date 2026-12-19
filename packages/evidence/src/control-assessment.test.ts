@@ -20,6 +20,7 @@ import {
 import { isPlainDataTree, MAX_DEPTH, MAX_ENTRIES, MAX_RECORD_BYTES, MAX_VALUES } from "./control-plain.ts";
 import { Buffer } from "node:buffer";
 import { types } from "node:util";
+import { constants, runInThisContext } from "node:vm";
 import { canonicalBudget, canonicalByteLength, escapedStringBytes, MAX_CANONICAL_BYTES } from "./control-canonical-size.ts";
 
 const asOf = "2026-12-03T12:00:00.000Z";
@@ -1232,8 +1233,10 @@ describe("control guards refuse binary, boxed and namespace objects by brand", (
 
   it("refuses a module namespace object before any reflection on it", async () => {
     // Node's own import, so the namespace is the engine's object rather than a test-runner wrapper.
-    const load = new Function("specifier", "return import(specifier)") as (specifier: string) => Promise<object>;
-    const namespace = await load("node:path");
+    // The loader is named explicitly: without it, Node 20 and 22 refuse an import inside evaluated code.
+    const namespace = await (runInThisContext('import("node:path")', {
+      importModuleDynamically: constants.USE_MAIN_CONTEXT_DEFAULT_LOADER,
+    }) as Promise<object>);
     expect(types.isModuleNamespaceObject(namespace)).toBe(true);
     let plain: boolean | undefined;
     const walk = boundedWalk(() => { plain = isPlainDataTree(namespace); }, 1000);
