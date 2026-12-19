@@ -295,7 +295,8 @@ describe("control reassessment receipt size", () => {
   it("refuses a receipt whose one string escapes past the limit, and accepts it unescaped", () => {
     const { digest: _digest, ...body } = receipt();
     // Each quote escapes to two bytes, so this caseId alone is over the limit only once escaped.
-    const escaped = { ...body, caseId: '"'.repeat(MAX_RECORD_BYTES / 2 + 1), digest: "0".repeat(64) };
+    // Re-sealed, so a digest mismatch cannot mask removing the escaped-string byte charge.
+    const escaped = reseal({ ...body, caseId: '"'.repeat(MAX_RECORD_BYTES / 2 + 1), digest: "0".repeat(64) });
     expectRefusal(() => assertControlReassessmentReceipt(escaped), "TRANSITION_RECEIPT_INTEGRITY");
     const plain = reseal({ ...body, caseId: "c".repeat(MAX_RECORD_BYTES / 2 + 1), digest: "0".repeat(64) });
     expect(() => assertControlReassessmentReceipt(plain)).not.toThrow();

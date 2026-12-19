@@ -718,6 +718,10 @@ describe("control guards walk shared data once, and charge it at every occurrenc
     const granted = defined(input.policy.reviewers[0], "policy reviewer");
     const shared = nested(MAX_DEPTH - 1);
     expect(() => assertControlWriter(input.policy, input.organizationId, { ...granted, a: shared } as ControlActor)).not.toThrow();
+    // Proven first at depth 1 through `a`, then reached deeper through `b.x` at exact MAX_DEPTH: accepted.
+    const sub = nested(MAX_DEPTH - 2);
+    const atLimit = { ...granted, a: sub, b: { x: sub } } as ControlActor;
+    expect(() => assertControlWriter(input.policy, input.organizationId, atLimit)).not.toThrow();
     // Proven first at depth 1 through `a`, then reached at depth 2 through `b.x`, one level too deep.
     const twice = { ...granted, a: shared, b: { x: shared } } as ControlActor;
     expectRefusal(() => assertControlWriter(input.policy, input.organizationId, twice), "CONTROL_REVIEWER_UNAUTHORIZED");
@@ -1349,6 +1353,17 @@ describe("control guards read decision fields as own properties", () => {
     expect(() => assertControlWriter(input.policy, input.organizationId, { kind: granted.kind, id: granted.id })).not.toThrow();
   });
 
+  it("refuses a policy reviewer entry whose id only an Object.prototype getter supplies", () => {
+    const { input } = fixture();
+    const granted = defined(input.policy.reviewers[0], "policy reviewer");
+    const policy = { ...input.policy, reviewers: [{ kind: granted.kind } as ControlActor] };
+    const failure = whilePolluted("id", granted.id,
+      () => assertControlWriter(policy, input.organizationId, { kind: granted.kind, id: granted.id }));
+    expectRefusedWith(failure, "CONTROL_REVIEWER_UNAUTHORIZED");
+    // Control: the same policy with the reviewer's own id, no pollution.
+    expect(() => assertControlWriter(input.policy, input.organizationId, { kind: granted.kind, id: granted.id })).not.toThrow();
+  });
+
   it("refuses an approval whose approver only an Object.prototype getter supplies", () => {
     const s = fixture();
     const granted = defined(s.input.policy.reviewers[0], "policy reviewer");
@@ -1393,10 +1408,13 @@ describe("control canonical size counts escaped bytes without building text", ()
 
   it("never builds the JSON text of a string or key to count it", () => {
     const value = { "k\"ey": ["v\n", "é", { inner: "\ud800" }], n: -0, b: true, z: null };
+    const topString = "v\n\"é\ud800";
     const expected = canonicalBytes(value);
+    const expectedTopString = canonicalBytes(topString);
     const stringify = JSON.stringify;
     let stringCalls = 0;
     let measured: number | undefined;
+    let measuredTopString: number | undefined;
     const counting = (input: unknown, ...rest: unknown[]): unknown => {
       if (typeof input === "string") stringCalls += 1;
       return Reflect.apply(stringify, JSON, [input, ...rest]);
@@ -1404,11 +1422,13 @@ describe("control canonical size counts escaped bytes without building text", ()
     Object.defineProperty(JSON, "stringify", { value: counting, configurable: true, writable: true });
     try {
       measured = canonicalByteLength(value);
+      measuredTopString = canonicalByteLength(topString);
     } finally {
       Object.defineProperty(JSON, "stringify", { value: stringify, configurable: true, writable: true });
     }
     expect(stringCalls).toBe(0);
     expect(measured).toBe(expected);
+    expect(measuredTopString).toBe(expectedTopString);
   });
 
   it("answers a string longer than the budget from its length, before reading a character", () => {
@@ -1503,8 +1523,26 @@ describe("control guard limits and checks, each isolated", () => {
     // {"":"..."}: braces, the empty key, its colon and the string's quotes are 7 of the bytes.
     expect(isPlainDataTree({ "": "x".repeat(1_000_000 - 2 - 5) })).toBe(true);
     expect(isPlainDataTree({ "": "x".repeat(1_000_000 - 2 - 4) })).toBe(false);
+    // 10 arrays of 9,999 references to {"":0}: 1 + 10 * (1 + 9,999 * 2) = 199,991 values,
+    // under 900 KB under both size measures, so 9 scalar keys fit at 200,000 and 10 pass it.
+    const row = new Array<unknown>(9_999).fill({ "": 0 });
+    const ten: Record<string, unknown> = {};
+    for (let i = 0; i < 10; i += 1) ten[`a${i}`] = row;
+    const atValues: Record<string, unknown> = { ...ten };
+    for (let i = 0; i < 9; i += 1) atValues[`n${i}`] = 0;
+    expect(isPlainDataTree(atValues)).toBe(true);
+    expect(isPlainDataTree({ ...atValues, n9: 0 })).toBe(false);
     expect(canonicalBudget()("x".repeat(8 * 1024 * 1024 - 2))).toBeUndefined();
     expect(canonicalBudget()("x".repeat(8 * 1024 * 1024 - 1))).toBe("Control data exceeds the canonical size limit");
+  });
+
+  it("charges commas between object members and array elements at the record byte limit", () => {
+    // {"":"x…","a":0}: 13 bytes plus n, lower is n + 8, so only the comma pushes bytes past MAX_RECORD_BYTES.
+    expect(isPlainDataTree({ "": "x".repeat(MAX_RECORD_BYTES - 13), a: 0 })).toBe(true);
+    expect(isPlainDataTree({ "": "x".repeat(MAX_RECORD_BYTES - 12), a: 0 })).toBe(false);
+    // ["\"\"…","x…"]: 10 quotes escape to 20 bytes, so bytes = n + 27 while lower = n + 23.
+    expect(isPlainDataTree(['"'.repeat(10), "x".repeat(MAX_RECORD_BYTES - 27)])).toBe(true);
+    expect(isPlainDataTree(['"'.repeat(10), "x".repeat(MAX_RECORD_BYTES - 26)])).toBe(false);
   });
 
   it("refuses a cycle at once, before the depth cap could answer", () => {

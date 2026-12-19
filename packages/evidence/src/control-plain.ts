@@ -42,12 +42,12 @@ const json = JSON as typeof JSON & { isRawJSON?: (value: unknown) => boolean };
  * primitive, a module namespace object, a raw JSON object (each refused by its brand,
  * whatever its prototype), an own accessor property, an own "toJSON" or "__proto__"
  * property, a prototype other than Object.prototype or null (Array.prototype for
- * arrays), a symbol key, a non-enumerable key, a function, symbol, bigint or undefined value (as an
- * array element or an object member alike), NaN or an infinity, a sparse array or an
- * array with any key other than its length and a canonical index below that length,
- * a cycle, an object deeper than MAX_DEPTH, an object with more than MAX_ENTRIES own
- * keys, more than MAX_VALUES values in all, and more than MAX_RECORD_BYTES under
- * either serialized-size measure.
+ * arrays), a symbol key, a non-enumerable key, a function, symbol, bigint or
+ * undefined value (as an array element or an object member alike), NaN or an
+ * infinity, a sparse array or an array with any key other than its length and a
+ * canonical index below that length, a cycle, an object deeper than MAX_DEPTH, an
+ * object with more than MAX_ENTRIES own keys, more than MAX_VALUES values in all,
+ * and more than MAX_RECORD_BYTES under either serialized-size measure.
  * A Proxy, live or revoked, is refused before any operation that could trap or
  * throw on it, so guards call this before any other operation on their input. Any
  * other throw from the reflection the walk uses (a module namespace binding not yet
