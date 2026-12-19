@@ -85,25 +85,47 @@ function acceptOptions(overrides: Partial<AcceptCryptoPolicyOptions> = {}): Acce
   };
 }
 
-/** Sign and accept a policy, as a host would, so a test can act on it. */
-function accepted(policy: unknown): VerifiedCryptoPolicy {
+function acceptExactly(policy: unknown): VerifiedCryptoPolicy {
   const result = acceptCryptoPolicy(signPolicy(policy), acceptOptions());
   if (!result.ok) throw new Error(`policy not accepted: ${JSON.stringify(result.issues)}`);
   return result.value;
 }
 
-const BASELINE = accepted(DEFAULT_SYNTHETIC_CRYPTO_POLICY);
+const BASELINE = acceptExactly(DEFAULT_SYNTHETIC_CRYPTO_POLICY);
+
+let variants = 0;
+
+/**
+ * Sign and accept a policy, as a host would, so a test can act on it. One
+ * process holds one history per policyId, so a variant of the baseline gets an
+ * id of its own and cannot supersede the policy of another test.
+ */
+function accepted(policy: unknown): VerifiedCryptoPolicy {
+  const record = policy as CryptoPolicy;
+  if (record.policyId !== BASELINE.policyId) return acceptExactly(record);
+  variants += 1;
+  return acceptExactly({ ...record, policyId: `${BASELINE.policyId}-variant-${variants}` });
+}
+
+/** An envelope of the baseline policy, as it would read under this variant's id. */
+function under(policy: CryptoPolicy, raw: Record<string, unknown>): Record<string, unknown> {
+  return raw.policyId === BASELINE.policyId ? { ...raw, policyId: policy.policyId } : raw;
+}
+
+function canRead(raw: Record<string, unknown>, policy: VerifiedCryptoPolicy, nowIso: string): boolean {
+  return canReadEnvelope(under(policy, raw), policy, nowIso);
+}
 
 function codes(result: { ok: boolean; issues?: readonly { code: string }[] }): string[] {
   return result.ok ? [] : (result.issues ?? []).map((item) => item.code);
 }
 
 function envelopeCodes(
-  raw: unknown,
+  raw: Record<string, unknown>,
   policy: VerifiedCryptoPolicy,
   options: Partial<ValidateCryptoEnvelopeOptions> = {},
 ): string[] {
-  return codes(validateCryptoEnvelope(raw, policy, { nowIso: NOW_ISO, ...options }));
+  return codes(validateCryptoEnvelope(under(policy, raw), policy, { nowIso: NOW_ISO, ...options }));
 }
 
 type Entry = CryptoPolicy["algorithms"][number];
@@ -465,7 +487,7 @@ describe("accepting a signed policy", () => {
     for (const policy of [forged, { ...BASELINE }, structuredClone(BASELINE), new Proxy(BASELINE, {})]) {
       const cast = policy as unknown as VerifiedCryptoPolicy;
       expect(envelopeCodes(legacyWrite, cast, { operation: "write" })).toEqual(["policy_not_verified"]);
-      expect(canReadEnvelope(makeValidEnvelope(), cast, NOW_ISO)).toBe(false);
+      expect(canRead(makeValidEnvelope(), cast, NOW_ISO)).toBe(false);
       expect(codes(selectWriteAlgorithm(cast, "kem", NOW_ISO))).toEqual(["policy_not_verified"]);
       expect(codes(negotiateAlgorithm(["X25519"], cast, "kem", NOW_ISO))).toEqual(["policy_not_verified"]);
     }
@@ -549,10 +571,13 @@ describe("accepting a signed policy", () => {
   });
 
   it("refuses an older policy, a different one at the same version, and another policyId", () => {
-    const second = accepted(clonePolicy({ policyVersion: 2 }));
-    const lastAccepted = cryptoPolicyRecord(second);
+    // A policyId this process has not accepted, so only the stored record can refuse.
+    const own = { policyId: "stored-record-policy" };
+    const second = clonePolicy({ ...own, policyVersion: 2 }) as unknown as VerifiedCryptoPolicy;
+    // Stored as JSON, as a host would.
+    const lastAccepted = JSON.parse(JSON.stringify(cryptoPolicyRecord(second)));
     const attempt = (overrides: Partial<Record<string, unknown>>) =>
-      codes(acceptCryptoPolicy(signPolicy(clonePolicy(overrides)), acceptOptions({ lastAccepted })));
+      codes(acceptCryptoPolicy(signPolicy(clonePolicy({ ...own, ...overrides })), acceptOptions({ lastAccepted })));
 
     expect(attempt({ policyVersion: 1 })).toEqual(["policy_rollback"]);
     expect(attempt({ policyVersion: 2, allowLegacyReads: false })).toEqual(["policy_version_conflict"]);
@@ -560,13 +585,63 @@ describe("accepting a signed policy", () => {
     // Controls: the same policy again after a restart, and the next version.
     expect(attempt({ policyVersion: 2 })).toEqual([]);
     expect(attempt({ policyVersion: 3 })).toEqual([]);
-    // The record survives being stored as JSON.
-    const stored = JSON.parse(JSON.stringify(lastAccepted));
-    expect(
-      codes(
-        acceptCryptoPolicy(signPolicy(clonePolicy({ policyVersion: 2 })), acceptOptions({ lastAccepted: stored })),
+  });
+
+  it("stops an older accepted policy from deciding as soon as a newer one is accepted", () => {
+    const own = { policyId: "superseded-policy" };
+    const v4 = policyWith({}, { ...own, policyVersion: 4 });
+    const stored = makeValidEnvelope({ ...own, policyVersion: 4 });
+    const decisions = (policy: VerifiedCryptoPolicy) => [
+      envelopeCodes(stored, policy),
+      envelopeCodes(stored, policy, { operation: "write" }),
+      codes(selectWriteAlgorithm(policy, "kem", NOW_ISO)),
+      codes(negotiateAlgorithm(["X25519-ML-KEM-768"], policy, "kem", NOW_ISO)),
+    ];
+    expect(decisions(v4)).toEqual([[], [], [], []]);
+
+    // A newer version that is NOT accepted changes nothing.
+    const v5 = clonePolicy({
+      ...own,
+      policyVersion: 5,
+      algorithms: DEFAULT_SYNTHETIC_CRYPTO_POLICY.algorithms.map((entry) =>
+        entry.id === "X25519-ML-KEM-768" ? { ...entry, ...EMERGENCY } : entry,
       ),
-    ).toEqual([]);
+    });
+    const signed = signPolicy(v5);
+    expect(codes(acceptCryptoPolicy(signed, acceptOptions({ verifySignature: () => false })))).toEqual([
+      "invalid_policy_signature",
+    ]);
+    expect(decisions(v4)).toEqual([[], [], [], []]);
+
+    // Accepted: a caller still holding version 4 cannot use the disabled algorithm.
+    const current = accepted(v5);
+    const refused = ["policy_superseded"];
+    expect(decisions(v4)).toEqual([refused, refused, refused, refused]);
+    expect(canRead(stored, v4, NOW_ISO)).toBe(false);
+    expect(envelopeCodes(stored, current)).toEqual(["emergency_disabled"]);
+
+    // Accepting the same version again does not retire the first object, and
+    // another policyId is not affected.
+    const again = accepted(v5);
+    for (const policy of [current, again]) {
+      expect(negotiateAlgorithm(["ML-KEM-768"], policy, "kem", NOW_ISO).ok).toBe(true);
+    }
+    expect(selectWriteAlgorithm(BASELINE, "kem", NOW_ISO).ok).toBe(true);
+  });
+
+  it("does not let an out-of-date stored record bring back an older policy in the same process", () => {
+    const own = { policyId: "stale-record-policy" };
+    accepted(clonePolicy({ ...own, policyVersion: 5 }));
+    for (const lastAccepted of [
+      FIRST_POLICY_USE,
+      cryptoPolicyRecord(clonePolicy({ ...own, policyVersion: 4 }) as unknown as VerifiedCryptoPolicy),
+    ] as const) {
+      const attempt = (overrides: Partial<Record<string, unknown>>) =>
+        codes(acceptCryptoPolicy(signPolicy(clonePolicy({ ...own, ...overrides })), acceptOptions({ lastAccepted })));
+      expect(attempt({ policyVersion: 4 })).toEqual(["policy_rollback"]);
+      expect(attempt({ policyVersion: 5, allowLegacyReads: false })).toEqual(["policy_version_conflict"]);
+      expect(attempt({ policyVersion: 5 })).toEqual([]);
+    }
   });
 
   it("does not mistake a lost or damaged record for a first use", () => {
@@ -661,7 +736,7 @@ describe("downgrade resistance and emergency algorithm disablement", () => {
   it("refuses emergency-disabled algorithms for reads, writes, and negotiation without silent downgrade", () => {
     const emergency = policyWith({ "X25519-ML-KEM-768": EMERGENCY }, { policyVersion: 2 });
     const stored = makeValidEnvelope();
-    expect(canReadEnvelope(stored, emergency, NOW_ISO)).toBe(false);
+    expect(canRead(stored, emergency, NOW_ISO)).toBe(false);
     // The archival override is for deprecated algorithms and must not reach this one.
     expect(envelopeCodes(stored, emergency, { allowDeprecatedRead: true })).toEqual(["emergency_disabled"]);
     expect(envelopeCodes(makeValidEnvelope({ policyVersion: 2 }), emergency, { operation: "write" })).toEqual([
@@ -703,7 +778,7 @@ describe("recovering data after an emergency disablement", () => {
     const stored = makeValidEnvelope();
 
     // An ordinary read still refuses: recovery is a separate, named step.
-    expect(canReadEnvelope(stored, policy, NOW_ISO)).toBe(false);
+    expect(canRead(stored, policy, NOW_ISO)).toBe(false);
     expect(envelopeCodes(stored, policy, { operation: "recover" })).toEqual([]);
 
     const replacement = selectWriteAlgorithm(policy, "kem", NOW_ISO);
@@ -717,7 +792,7 @@ describe("recovering data after an emergency disablement", () => {
       createdAt: NOW_ISO,
     });
     expect(envelopeCodes(rewritten, policy, { operation: "write" })).toEqual([]);
-    expect(canReadEnvelope(rewritten, policy, NOW_ISO)).toBe(true);
+    expect(canRead(rewritten, policy, NOW_ISO)).toBe(true);
   });
 
   it("stays closed unless the accepted policy opens it for that purpose", () => {
@@ -773,8 +848,8 @@ describe("reads-first rollout, feature-flag write controls, deprecation, and rol
     expect(envelopeCodes(writtenUnderV1, BASELINE, { operation: "write" })).toEqual([]);
 
     const v3 = policyWith({ "ML-KEM-768": { status: "legacy_read_only" } }, { policyVersion: 3 });
-    expect(canReadEnvelope(writtenUnderV1, v3, NOW_ISO)).toBe(true);
-    expect(canReadEnvelope(makeValidEnvelope(LEGACY_KEM), v3, NOW_ISO)).toBe(true);
+    expect(canRead(writtenUnderV1, v3, NOW_ISO)).toBe(true);
+    expect(canRead(makeValidEnvelope(LEGACY_KEM), v3, NOW_ISO)).toBe(true);
 
     // The CURRENT policy judges the algorithm: an old version number buys nothing.
     const closed = policyWith(
@@ -798,8 +873,8 @@ describe("reads-first rollout, feature-flag write controls, deprecation, and rol
     const newKemEnvelope = makeValidEnvelope({ envelopeId: "env-hybrid-kem" });
 
     // The kem floor is hybrid_pq, and it does not block reading older data...
-    expect(canReadEnvelope(legacyKemEnvelope, BASELINE, NOW_ISO)).toBe(true);
-    expect(canReadEnvelope(newKemEnvelope, BASELINE, NOW_ISO)).toBe(true);
+    expect(canRead(legacyKemEnvelope, BASELINE, NOW_ISO)).toBe(true);
+    expect(canRead(newKemEnvelope, BASELINE, NOW_ISO)).toBe(true);
     // ...unless the caller asks for a floor on this read.
     expect(envelopeCodes(legacyKemEnvelope, BASELINE, { minimumSecurityTier: "hybrid_pq" })).toEqual([
       "downgrade_rejected",
@@ -810,7 +885,7 @@ describe("reads-first rollout, feature-flag write controls, deprecation, and rol
 
     const noLegacyPolicy = policyWith({}, { allowLegacyReads: false });
     expect(envelopeCodes(legacyKemEnvelope, noLegacyPolicy)).toEqual(["legacy_reads_disabled"]);
-    expect(canReadEnvelope(newKemEnvelope, noLegacyPolicy, NOW_ISO)).toBe(true);
+    expect(canRead(newKemEnvelope, noLegacyPolicy, NOW_ISO)).toBe(true);
 
     const deprecatedPolicy = policyWith({
       X25519: { status: "deprecated", deprecatedAt: "2026-12-01T00:00:00.000Z" },
@@ -825,7 +900,7 @@ describe("reads-first rollout, feature-flag write controls, deprecation, and rol
     expect(envelopeCodes(makeValidEnvelope(), writeGated, { operation: "write" })).toEqual([
       "write_disabled_by_policy",
     ]);
-    expect(canReadEnvelope(makeValidEnvelope(), writeGated, NOW_ISO)).toBe(true);
+    expect(canRead(makeValidEnvelope(), writeGated, NOW_ISO)).toBe(true);
   });
 
   it("refuses a preferred algorithm it cannot use instead of quietly choosing another", () => {

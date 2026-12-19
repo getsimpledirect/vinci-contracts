@@ -1698,12 +1698,19 @@ const AUTHORITY_GUARDS = [
       lastAccepted: "first-use",
       verifySignature: () => true,
     };
-    const accept = (changes = {}) => {
-      const result = contractsModule?.acceptCryptoPolicy(
-        signed({ ...syntheticPolicy, ...changes }),
+    // A changed policy gets its own policyId: one process holds one history per
+    // id, and a second policy at the same version would be refused as a conflict.
+    // A refusal here must not pass as a control, so it is an error.
+    let variants = 0;
+    const accept = (changes) => {
+      if (contractsModule === undefined) return undefined;
+      const policyId = changes ? `synthetic-variant-${++variants}` : syntheticPolicy.policyId;
+      const result = contractsModule.acceptCryptoPolicy(
+        signed({ ...syntheticPolicy, ...changes, policyId }),
         acceptOptions,
       );
-      return result?.ok ? result.value : undefined;
+      if (!result.ok) throw new Error(`control policy not accepted: ${JSON.stringify(result.issues)}`);
+      return result.value;
     };
     const policy = accept();
     const validEnvelope = {
@@ -1782,9 +1789,13 @@ const AUTHORITY_GUARDS = [
         export: "canReadEnvelope",
         label: "canReadEnvelope(envelope, hostile policy, nowIso)",
         call: (fn, hostile) => fn(validEnvelope, hostile, nowIso),
-        control: (fn) =>
-          fn(validEnvelope, policy, nowIso) === true
-          && fn(legacyEnvelope, accept({ allowLegacyReads: false }), nowIso) === false,
+        control: (fn) => {
+          const strict = accept({ allowLegacyReads: false });
+          const { policyId } = strict;
+          return fn(validEnvelope, policy, nowIso) === true
+            && fn({ ...validEnvelope, policyId }, strict, nowIso) === true
+            && fn({ ...legacyEnvelope, policyId }, strict, nowIso) === false;
+        },
       },
       {
         pkg: "@getsimpledirect/vinci-contracts",

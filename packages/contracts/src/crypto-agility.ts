@@ -878,6 +878,34 @@ export function validateCryptoPolicy(
 /** Policies accepted by {@link acceptCryptoPolicy} in this process. */
 const VERIFIED_POLICIES = new WeakSet<object>();
 
+/**
+ * The newest accepted version of each policyId in this process. Only a signed
+ * and accepted policy adds an entry, so a sender cannot grow or advance it.
+ */
+const NEWEST_ACCEPTED = new Map<string, AcceptedPolicyRecord>();
+
+/** Older than an accepted policy, or a different one at the same version. */
+function conflictWithAccepted(
+  policy: CryptoPolicy,
+  accepted: AcceptedPolicyRecord,
+): ValidationIssue | undefined {
+  if (policy.policyVersion < accepted.policyVersion) {
+    return issue(
+      "/policy/policyVersion",
+      "policy_rollback",
+      "policyVersion is older than the last accepted policy",
+    );
+  }
+  if (policy.policyVersion === accepted.policyVersion && canonicalize(policy) !== accepted.canonicalPolicy) {
+    return issue(
+      "/policy/policyVersion",
+      "policy_version_conflict",
+      "a different policy was already accepted at this policyVersion",
+    );
+  }
+  return undefined;
+}
+
 const POLICY_SIGNING_DOMAIN = "vinci:crypto-policy:v1";
 
 /**
@@ -1083,29 +1111,25 @@ export function acceptCryptoPolicy(
         issue("/policy/policyId", "policy_id_mismatch", "policyId differs from the last accepted policy"),
       ]);
     }
-    if (policy.policyVersion < last.policyVersion) {
-      return fail([
-        issue("/policy/policyVersion", "policy_rollback", "policyVersion is older than the last accepted policy"),
-      ]);
-    }
-    if (policy.policyVersion === last.policyVersion && canonicalize(policy) !== last.canonicalPolicy) {
-      return fail([
-        issue(
-          "/policy/policyVersion",
-          "policy_version_conflict",
-          "a different policy was already accepted at this policyVersion",
-        ),
-      ]);
-    }
+    const storedConflict = conflictWithAccepted(policy, last);
+    if (storedConflict !== undefined) return fail([storedConflict]);
+  }
+  // The stored record can be out of date while this process already knows better.
+  const newest = NEWEST_ACCEPTED.get(policy.policyId);
+  if (newest !== undefined) {
+    const processConflict = conflictWithAccepted(policy, newest);
+    if (processConflict !== undefined) return fail([processConflict]);
   }
 
+  NEWEST_ACCEPTED.set(policy.policyId, cryptoPolicyRecord(policy as VerifiedCryptoPolicy));
   VERIFIED_POLICIES.add(policy);
   return ok(policy as VerifiedCryptoPolicy, {});
 }
 
 /**
- * The gate every decision goes through: was this exact object accepted, and is
- * it still inside its validity window? An accepted policy is deeply frozen, so
+ * The gate every decision goes through: was this exact object accepted, is it
+ * still the newest version accepted here, and is it inside its validity window?
+ * An accepted policy is deeply frozen, so
  * its structure is not checked again.
  */
 function requireVerifiedPolicy(policy: unknown, nowIso: unknown): ValidationResult<CryptoPolicy> {
@@ -1120,6 +1144,12 @@ function requireVerifiedPolicy(policy: unknown, nowIso: unknown): ValidationResu
     ]);
   }
   const accepted = policy as CryptoPolicy;
+  const newest = NEWEST_ACCEPTED.get(accepted.policyId);
+  if (newest === undefined || accepted.policyVersion < newest.policyVersion) {
+    return fail([
+      issue("/policyVersion", "policy_superseded", "a newer version of this policy has been accepted"),
+    ]);
+  }
   const now = Date.parse(nowIso);
   if (now < Date.parse(accepted.issuedAt)) {
     return fail([
