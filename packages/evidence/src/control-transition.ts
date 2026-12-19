@@ -1,5 +1,7 @@
-import { isCanonicalTimestamp, isDigest, isNonBlankText, toPlainRecord } from "@getsimpledirect/vinci-contracts";
+import { isCanonicalTimestamp, isDigest, isNonBlankText } from "@getsimpledirect/vinci-contracts";
 import { controlDigest, ControlAssessmentError, type ControlActor } from "./control-assessment.ts";
+import { isPlainDataTree, ownField as own } from "./control-plain.ts";
+import { canonicalBudget } from "./control-canonical-size.ts";
 
 export interface ControlTransitionApplyRequest {
   proposalId: string;
@@ -48,13 +50,16 @@ const isPlainObject = (value: unknown): value is Record<string, unknown> =>
   value !== null && typeof value === "object" && !Array.isArray(value);
 
 export function assertControlTransitionApplyRequest(value: unknown): asserts value is ControlTransitionApplyRequest {
-  const plain = toPlainRecord(value);
-  if (!plain.ok) {
+  // Decide on the caller's own object once it is proven inert, never on a copy. The
+  // inertness check runs first: it is the only one safe on a revoked Proxy. It also
+  // applies the snapshot's limits, its 1,000,000-byte size limit among them.
+  if (!isPlainDataTree(value) || !isPlainObject(value)) {
     throw new ControlAssessmentError("TRANSITION_INVALID_REQUEST", "Expected transition request");
   }
-  const record = plain.value;
+  const record = value;
   const keys = Object.keys(record);
-  const { proposalId, idempotencyKey } = record;
+  // Read as own properties only: a missing field is absent, whatever a prototype defines.
+  const proposalId = own(record, "proposalId"), idempotencyKey = own(record, "idempotencyKey");
   if (keys.length !== 2 || !Object.hasOwn(record, "proposalId") || !Object.hasOwn(record, "idempotencyKey")
       || !isNonBlankText(proposalId) || !isNonBlankText(idempotencyKey)) {
     throw new ControlAssessmentError("TRANSITION_INVALID_REQUEST", "Only proposalId and idempotencyKey are accepted");
@@ -62,15 +67,16 @@ export function assertControlTransitionApplyRequest(value: unknown): asserts val
 }
 
 export function assertControlReassessmentReceipt(record: ControlReassessmentReceipt): void {
-  const plain = toPlainRecord(record);
-  if (!plain.ok) {
+  if (!isPlainDataTree(record) || !isPlainObject(record)) {
     throw new ControlAssessmentError("TRANSITION_RECEIPT_INTEGRITY", "Invalid native reassessment receipt");
   }
-  const r = plain.value;
+  const r: Record<string, unknown> = record;
   const keys = Object.keys(r);
   if (keys.length !== RECEIPT_KEYS.length || !RECEIPT_KEYS.every((k) => Object.hasOwn(r, k))) {
     throw new ControlAssessmentError("TRANSITION_RECEIPT_INTEGRITY", "Invalid native reassessment receipt");
   }
+  // Every receipt key is an own data property (checked just above); the approver's
+  // fields are read as own properties only.
   const { digest, ...body } = r;
   const {
     schemaVersion,
@@ -104,11 +110,17 @@ export function assertControlReassessmentReceipt(record: ControlReassessmentRece
       || !isDigest(approvalDigest)
       || !isPlainObject(approver)
       || Object.keys(approver).length !== 2
-      || !isNonBlankText(approver.kind)
-      || !isNonBlankText(approver.id)
+      || !isNonBlankText(own(approver, "kind"))
+      || !isNonBlankText(own(approver, "id"))
       || !isCanonicalTimestamp(recordedAt)
-      || !isDigest(digest)
-      || controlDigest(body) !== digest) {
+      || !isDigest(digest)) {
+    throw new ControlAssessmentError("TRANSITION_RECEIPT_INTEGRITY", "Invalid native reassessment receipt");
+  }
+  // Measured before building or hashing the canonical text. The walk's record limit
+  // already bounds the body; this budget still refuses while a prototype defines toJSON.
+  const refusal = canonicalBudget()(body);
+  if (refusal !== undefined) throw new ControlAssessmentError("CONTROL_INPUT_TOO_LARGE", refusal, 413);
+  if (controlDigest(body) !== digest) {
     throw new ControlAssessmentError("TRANSITION_RECEIPT_INTEGRITY", "Invalid native reassessment receipt");
   }
 }
