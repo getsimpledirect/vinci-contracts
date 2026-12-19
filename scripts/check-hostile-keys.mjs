@@ -467,12 +467,16 @@ function withinWalkBound(run, limit = 5000) {
   };
   Object.defineProperty(Reflect, "ownKeys", { value: (target) => { count(); return ownKeys(target); }, configurable: true, writable: true });
   Object.defineProperty(Object, "keys", { value: (target) => { count(); return keys(target); }, configurable: true, writable: true });
+  let result;
   try {
-    return run();
+    result = run();
   } finally {
     Object.defineProperty(Reflect, "ownKeys", { value: ownKeys, configurable: true, writable: true });
     Object.defineProperty(Object, "keys", { value: keys, configurable: true, writable: true });
   }
+  // isPlainDataTree turns any reflection throw into a refusal, so check the count again after run().
+  if (calls > limit) throw new Error(`visited more than ${limit} objects`);
+  return result;
 }
 
 const AUTHORITY_GUARDS = [
@@ -1085,8 +1089,11 @@ const AUTHORITY_GUARDS = [
           const refused = (actor) => () => controlRefusedWith("CONTROL_REVIEWER_UNAUTHORIZED", () => fn(f.policy, f.organizationId, actor));
           const cyclic = { ...f.actor };
           cyclic.self = cyclic;
-          // The cycle closes at depth 22, under the depth cap, so the walk reaches it.
-          const { root, bottom } = sharedDag(20);
+          // 10 levels (2,047 values written out, well under MAX_VALUES and MAX_RECORD_BYTES):
+          // with the cycle check it closes at depth 12 (7 policy + 12 actor = 19 objects);
+          // turning the cycle check into a leaf (S5) accepts it, and removing the cycle check
+          // altogether walks to MAX_DEPTH (7 + 33 = 40 objects), past the 25-object bound.
+          const { root, bottom } = sharedDag(10);
           bottom.back = root;
           return [
             ["toJSON presenting the granted reviewer", refused({ kind: f.actor.kind, id: "attacker", toJSON: () => f.actor })],
@@ -1111,7 +1118,7 @@ const AUTHORITY_GUARDS = [
             // 200,001 values, one over the budget, with both sizes under their limit; the
             // positive control accepts the same actor at 200,000.
             ["granted reviewer one value over the walk budget", refused({ ...f.actor, extra: valueBudgetExtra(7) })],
-            ["granted reviewer with a cycle inside shared data", () => withinWalkBound(refused({ ...f.actor, extra: root }))],
+            ["granted reviewer with a cycle inside shared data", () => withinWalkBound(refused({ ...f.actor, extra: root }), 25)],
           ];
         },
         call: (fn, hostile) => {
@@ -1289,7 +1296,8 @@ const AUTHORITY_GUARDS = [
             ["revoked proxy", refused(revokedProxy())],
             ["valid request with an own toJSON function", refused({ ...valid, toJSON: () => valid })],
             ["valid request with an own inert toJSON", refused({ ...valid, toJSON: "inert" })],
-            ["shared data under an extra key", () => withinWalkBound(refused({ ...valid, extra: sharedDag(60).root }))],
+            // Within the depth cap, so only the walk's shared-data memo keeps the work small.
+            ["shared data under an extra key", () => withinWalkBound(refused({ ...valid, extra: sharedDag(OVERSIZED_DAG_LEVELS).root }))],
           ];
         },
         call: (fn, hostile) => controlGuardAccepts(fn, hostile),
@@ -1311,7 +1319,8 @@ const AUTHORITY_GUARDS = [
             ["toJSON presenting the sealed body", refused({ ...altered, toJSON: () => body })],
             ["getter presenting the sealed recordedAt", refused(withGetter(sealed, "recordedAt"))],
             ["revoked proxy", refused(revokedProxy())],
-            ["shared data under an extra key", () => withinWalkBound(refused({ ...sealed, extra: sharedDag(60).root }))],
+            // Within the depth cap, so only the walk's shared-data memo keeps the work small.
+            ["shared data under an extra key", () => withinWalkBound(refused({ ...sealed, extra: sharedDag(OVERSIZED_DAG_LEVELS).root }))],
           ];
         },
         call: (fn, hostile) => controlGuardAccepts(fn, hostile),
