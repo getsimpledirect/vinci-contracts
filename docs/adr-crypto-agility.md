@@ -1,6 +1,6 @@
 # ADR: Cryptographic Agility — Shared Algorithm Registry, Typed Envelope, and Migration Policy
 
-- **Status:** Proposed (Draft PR — awaiting independent `engine:codex` verification and owner/product review)
+- **Status:** Accepted. Reviewed and merged in #61; George's security acceptance is recorded on 2026-12-19 (item 79).
 - **Date:** 2026-12-05
 - **Primary Story:** [PLAT-143](https://app.plane.so/simpledirect/browse/PLAT-143/) — *Security upgrade — Cryptographic agility: shared algorithm registry, envelope and migration policy*
 - **Program:** [OPS-107](https://app.plane.so/simpledirect/browse/OPS-107/) — *Security upgrade — Company-wide cryptographic resilience program and product accountability*
