@@ -1,3 +1,4 @@
+import { canonicalize } from "./canonical.ts";
 import { hasField, toPlainRecord, type PlainRecord } from "./plain-record.ts";
 import { fail, ok, type ValidationIssue, type ValidationResult } from "./result.ts";
 import {
@@ -5,6 +6,7 @@ import {
   isDigest,
   isIdentifier,
   isNonBlankText,
+  ownData,
   safeLabel,
 } from "./scalars.ts";
 import type { SchemaMeta } from "./schema-meta.ts";
@@ -36,6 +38,19 @@ export const CRYPTO_PURPOSES = [
 export type CryptoPurpose = (typeof CRYPTO_PURPOSES)[number];
 
 /**
+ * Purposes whose stored data can be recovered after an emergency disablement.
+ *
+ * Only confidentiality purposes qualify: their data can be decrypted once and
+ * written again under an approved algorithm. A signature made with a broken
+ * algorithm proves nothing, and no re-wrapping step restores what it used to
+ * prove, so `signature`, `trust_anchor` and `authorization` are never
+ * recoverable.
+ */
+export const RECOVERABLE_PURPOSES = ["kem", "aead", "key_wrap", "kdf"] as const;
+
+export type RecoverablePurpose = (typeof RECOVERABLE_PURPOSES)[number];
+
+/**
  * Lifecycle state of an algorithm in a {@link CryptoPolicy}.
  *
  * - `active`: permitted for writes, reads, and negotiation.
@@ -43,8 +58,10 @@ export type CryptoPurpose = (typeof CRYPTO_PURPOSES)[number];
  *   when `allowLegacyReads` is true.
  * - `deprecated`: forbidden for writes and negotiation; refused by default on
  *   reads unless explicit archival recovery is requested.
- * - `disabled_emergency`: immediately refused for ALL operations with no silent
- *   downgrade and no override flag.
+ * - `disabled_emergency`: refused for writes, negotiation and every ordinary
+ *   read, with no silent downgrade. The one way back to stored data is
+ *   `operation: "recover"`, which the accepted policy must enable per purpose
+ *   (see {@link RECOVERABLE_PURPOSES}).
  */
 export const ALGORITHM_STATUSES = [
   "active",
@@ -82,6 +99,10 @@ const DOMAIN_SEPARATION_PATTERN = /^[A-Za-z0-9][A-Za-z0-9.:/_-]{2,127}$/;
 
 export function isCryptoPurpose(value: unknown): value is CryptoPurpose {
   return typeof value === "string" && (CRYPTO_PURPOSES as readonly string[]).includes(value);
+}
+
+function isRecoverablePurpose(value: unknown): value is RecoverablePurpose {
+  return typeof value === "string" && (RECOVERABLE_PURPOSES as readonly string[]).includes(value);
 }
 
 export function isAlgorithmStatus(value: unknown): value is AlgorithmStatus {
@@ -125,9 +146,73 @@ export interface CryptoPolicy {
   readonly allowLegacyReads: boolean;
   readonly requireDomainSeparation: boolean;
   readonly writeEnabledPurposes: readonly CryptoPurpose[];
+  /** Purposes for which `operation: "recover"` is open. Absent means none. */
+  readonly recoveryEnabledPurposes?: readonly RecoverablePurpose[];
   readonly preferredWriteAlgorithmIds?: Readonly<Partial<Record<CryptoPurpose, string>>>;
   readonly algorithms: readonly AlgorithmRegistryEntry[];
   readonly issuerKeyId: string;
+}
+
+declare const verifiedPolicyBrand: unique symbol;
+
+/**
+ * A policy that {@link acceptCryptoPolicy} accepted in this process.
+ *
+ * The brand is for the compiler. At run time the same fact is checked against a
+ * private set of accepted objects, so a cast, a copy or an edited clone is
+ * refused with `policy_not_verified`.
+ */
+export type VerifiedCryptoPolicy = CryptoPolicy & { readonly [verifiedPolicyBrand]: true };
+
+/** A policy as it travels: the policy plus its issuer's signature. */
+export interface SignedCryptoPolicy {
+  readonly policy: CryptoPolicy;
+  readonly signature: {
+    readonly algorithmId: string;
+    readonly keyId: string;
+    /** base64url, no padding. */
+    readonly value: string;
+  };
+}
+
+/**
+ * An issuer the host trusts, with the one algorithm its key may be used with.
+ * The algorithm is pinned here so that the sender cannot choose it.
+ */
+export interface TrustedPolicyIssuer {
+  readonly keyId: string;
+  readonly algorithmId: string;
+}
+
+/** What the host stores after each acceptance; see {@link cryptoPolicyRecord}. */
+export interface AcceptedPolicyRecord {
+  readonly policyId: string;
+  readonly policyVersion: number;
+  /** Canonical encoding of the accepted policy. */
+  readonly canonicalPolicy: string;
+}
+
+export interface PolicySignatureCheck {
+  readonly payload: Uint8Array;
+  readonly signature: string;
+  readonly keyId: string;
+  readonly algorithmId: string;
+}
+
+export interface AcceptCryptoPolicyOptions {
+  readonly nowIso: string;
+  readonly trustedIssuers: readonly TrustedPolicyIssuer[];
+  /**
+   * The record of the last accepted policy. `null` means this host has never
+   * accepted one, and must be written out: a lost record must not look like a
+   * first use.
+   */
+  readonly lastAccepted: AcceptedPolicyRecord | null;
+  /**
+   * Performs the actual signature check with a maintained library. Must return
+   * exactly `true` synchronously; anything else, a Promise included, refuses.
+   */
+  readonly verifySignature: (check: PolicySignatureCheck) => boolean;
 }
 
 export interface CryptoEnvelope {
@@ -148,7 +233,7 @@ export interface CryptoEnvelope {
 
 export interface ValidateCryptoEnvelopeOptions {
   readonly nowIso: string;
-  readonly operation?: "read" | "write";
+  readonly operation?: "read" | "write" | "recover";
   readonly expectedPurpose?: CryptoPurpose;
   readonly expectedDomainSeparation?: string;
   readonly minimumSecurityTier?: SecurityTier;
@@ -202,6 +287,7 @@ const POLICY_KNOWN_FIELDS = new Set([
   "allowLegacyReads",
   "requireDomainSeparation",
   "writeEnabledPurposes",
+  "recoveryEnabledPurposes",
   "preferredWriteAlgorithmIds",
   "algorithms",
   "issuerKeyId",
@@ -420,9 +506,20 @@ function validateAlgorithmEntry(
       ),
     );
   }
+  const emergencyStateAgrees = (rawEntry.status === "disabled_emergency") === hasEmergencyAt;
+  if (!emergencyStateAgrees) {
+    issues.push(
+      issue(
+        `${path}/emergencyDisabledAt`,
+        "emergency_state_mismatch",
+        "emergencyDisabledAt must be present exactly when status is disabled_emergency",
+      ),
+    );
+  }
 
   if (
-    !isIdentifier(rawEntry.id)
+    !emergencyStateAgrees
+    || !isIdentifier(rawEntry.id)
     || !isCryptoPurpose(rawEntry.purpose)
     || !isSecurityTier(rawEntry.securityTier)
     || !isAlgorithmStatus(rawEntry.status)
@@ -462,6 +559,10 @@ function validateAlgorithmEntry(
 
 /**
  * Validate a {@link CryptoPolicy} record against a canonical validation timestamp.
+ *
+ * This checks SHAPE and TIME only. A policy that passes is well formed, not
+ * trusted: use {@link acceptCryptoPolicy} to obtain one the other functions in
+ * this module will act on.
  *
  * Fails closed on malformed structures, hostile keys, unknown fields,
  * duplicate algorithm IDs, wrong-purpose algorithm preferences, or expired /
@@ -584,6 +685,38 @@ export function validateCryptoPolicy(
       seenPurposes.add(entry);
       writeEnabledPurposes.push(entry);
     });
+  }
+
+  const recoveryEnabledPurposes: RecoverablePurpose[] = [];
+  const hasRecoveryPurposes = hasField(record, "recoveryEnabledPurposes");
+  if (hasRecoveryPurposes) {
+    if (!Array.isArray(record.recoveryEnabledPurposes)) {
+      issues.push(
+        issue("/recoveryEnabledPurposes", "invalid_array", "recoveryEnabledPurposes must be an array"),
+      );
+    } else {
+      record.recoveryEnabledPurposes.forEach((entry, index) => {
+        if (!isRecoverablePurpose(entry)) {
+          issues.push(
+            issue(
+              `/recoveryEnabledPurposes/${index}`,
+              "purpose_not_recoverable",
+              "recoveryEnabledPurposes entries must be RECOVERABLE_PURPOSES members",
+            ),
+          );
+        } else if (recoveryEnabledPurposes.includes(entry)) {
+          issues.push(
+            issue(
+              `/recoveryEnabledPurposes/${index}`,
+              "duplicate_purpose",
+              `duplicate purpose "${entry}" in recoveryEnabledPurposes`,
+            ),
+          );
+        } else {
+          recoveryEnabledPurposes.push(entry);
+        }
+      });
+    }
   }
 
   const algorithms: AlgorithmRegistryEntry[] = [];
@@ -725,6 +858,9 @@ export function validateCryptoPolicy(
       allowLegacyReads: record.allowLegacyReads as boolean,
       requireDomainSeparation: record.requireDomainSeparation as boolean,
       writeEnabledPurposes: Object.freeze(writeEnabledPurposes),
+      ...(hasRecoveryPurposes
+        ? { recoveryEnabledPurposes: Object.freeze(recoveryEnabledPurposes) }
+        : {}),
       ...(hasPreferredIds && preferredWriteAlgorithmIds !== undefined
         ? { preferredWriteAlgorithmIds }
         : {}),
@@ -735,17 +871,298 @@ export function validateCryptoPolicy(
   );
 }
 
+/** Policies accepted by {@link acceptCryptoPolicy} in this process. */
+const VERIFIED_POLICIES = new WeakSet<object>();
+
+const POLICY_SIGNING_DOMAIN = "vinci:crypto-policy:v1";
+
 /**
- * Validate a {@link CryptoEnvelope} against a validated {@link CryptoPolicy}
- * and canonical timestamp options.
+ * Upper bound on an encoded signature: room for the largest FIPS 205 signature
+ * (49,856 bytes), so a hostile sender cannot hand the verifier unbounded input.
+ */
+const MAX_POLICY_SIGNATURE_CHARS = 70_000;
+
+const SIGNED_POLICY_KNOWN_FIELDS = new Set(["policy", "signature"]);
+const POLICY_SIGNATURE_KNOWN_FIELDS = new Set(["algorithmId", "keyId", "value"]);
+
+/**
+ * Canonical UTF-8 bytes covered by a policy signature.
  *
- * Enforces purpose binding, domain separation, policy version matching,
- * payload/signature size bounds, emergency disablement refusal (never bypassed),
- * and read/write lifecycle rules without silent downgrade.
+ * The signature's algorithm and key id are covered, so neither can be rebound
+ * in transit, and the domain prefix stops a signature made for another record
+ * type from being replayed as a policy.
+ */
+export function cryptoPolicySigningPayload(
+  policy: CryptoPolicy,
+  signature: { readonly algorithmId: string; readonly keyId: string },
+): Uint8Array {
+  return new TextEncoder().encode(
+    canonicalize({
+      domain: POLICY_SIGNING_DOMAIN,
+      policy,
+      signature: { algorithmId: signature.algorithmId, keyId: signature.keyId },
+    }),
+  );
+}
+
+/** The record to store after an acceptance and pass back as `lastAccepted`. */
+export function cryptoPolicyRecord(policy: VerifiedCryptoPolicy): AcceptedPolicyRecord {
+  return Object.freeze({
+    policyId: policy.policyId,
+    policyVersion: policy.policyVersion,
+    canonicalPolicy: canonicalize(policy),
+  });
+}
+
+/**
+ * Accept a signed policy, or refuse it. The only source of a
+ * {@link VerifiedCryptoPolicy}.
+ *
+ * Refuses a policy that is malformed, outside its validity window, signed by a
+ * key or algorithm the host does not trust, badly signed, older than the last
+ * accepted one, or different from the last accepted one at the same version.
+ * Never throws, whatever the verifier does.
+ *
+ * The host must store {@link cryptoPolicyRecord} of the result durably before
+ * using it; the rollback check is only as good as that record.
+ */
+export function acceptCryptoPolicy(
+  raw: unknown,
+  options: AcceptCryptoPolicyOptions,
+): ValidationResult<VerifiedCryptoPolicy> {
+  const plain = toPlainRecord(raw);
+  if (!plain.ok) return plain;
+  const record = plain.value;
+
+  // `options` carries a function, so it cannot be snapshotted whole. Each field
+  // is read once, as an own data property, and the data fields are snapshotted.
+  const verifySignature = ownData(options, "verifySignature");
+  if (typeof verifySignature !== "function") {
+    return fail([
+      issue("/options/verifySignature", "missing_signature_verifier", "verifySignature must be a function"),
+    ]);
+  }
+  const suppliedLastAccepted = ownData(options, "lastAccepted");
+  const optionData = toPlainRecord({
+    nowIso: ownData(options, "nowIso") ?? null,
+    trustedIssuers: ownData(options, "trustedIssuers") ?? null,
+    // Absent is not null: see AcceptCryptoPolicyOptions.lastAccepted.
+    lastAccepted: suppliedLastAccepted === undefined ? false : suppliedLastAccepted,
+  });
+  if (!optionData.ok) {
+    return fail(optionData.issues.map((item) => issue(`/options${item.path}`, item.code, item.message)));
+  }
+  const { nowIso, trustedIssuers, lastAccepted } = optionData.value;
+
+  const issues: ValidationIssue[] = [];
+  rejectUnknownFields(record, SIGNED_POLICY_KNOWN_FIELDS, "", issues);
+
+  const trusted = new Map<string, string>();
+  if (!Array.isArray(trustedIssuers) || trustedIssuers.length === 0) {
+    issues.push(
+      issue("/options/trustedIssuers", "invalid_trusted_issuers", "trustedIssuers must be a non-empty array"),
+    );
+  } else {
+    trustedIssuers.forEach((entry: unknown, index: number) => {
+      if (
+        !isPlainRecordValue(entry)
+        || !isIdentifier(entry.keyId)
+        || !isIdentifier(entry.algorithmId)
+        || trusted.has(entry.keyId)
+      ) {
+        issues.push(
+          issue(
+            `/options/trustedIssuers/${index}`,
+            "invalid_trusted_issuers",
+            "each trusted issuer needs a keyId listed once and one algorithmId",
+          ),
+        );
+        return;
+      }
+      trusted.set(entry.keyId, entry.algorithmId);
+    });
+  }
+
+  let last: AcceptedPolicyRecord | undefined;
+  if (lastAccepted !== null) {
+    if (
+      !isPlainRecordValue(lastAccepted)
+      || !isIdentifier(lastAccepted.policyId)
+      || !isPositiveInteger(lastAccepted.policyVersion)
+      || typeof lastAccepted.canonicalPolicy !== "string"
+      || lastAccepted.canonicalPolicy === ""
+    ) {
+      issues.push(
+        issue(
+          "/options/lastAccepted",
+          "invalid_last_accepted",
+          "lastAccepted must be the stored record of the last accepted policy, or null for a first use",
+        ),
+      );
+    } else {
+      last = {
+        policyId: lastAccepted.policyId,
+        policyVersion: lastAccepted.policyVersion,
+        canonicalPolicy: lastAccepted.canonicalPolicy,
+      };
+    }
+  }
+
+  const signature = record.signature;
+  let signatureParts: SignedCryptoPolicy["signature"] | undefined;
+  if (!isPlainRecordValue(signature)) {
+    issues.push(issue("/signature", "invalid_record", "signature must be an object"));
+  } else {
+    rejectUnknownFields(signature, POLICY_SIGNATURE_KNOWN_FIELDS, "/signature", issues);
+    if (
+      !isIdentifier(signature.algorithmId)
+      || !isIdentifier(signature.keyId)
+      || typeof signature.value !== "string"
+      || signature.value.length > MAX_POLICY_SIGNATURE_CHARS
+      || !/^[A-Za-z0-9_-]+$/.test(signature.value)
+    ) {
+      issues.push(
+        issue(
+          "/signature",
+          "invalid_signature_encoding",
+          "signature needs an algorithmId, a keyId and a bounded base64url value",
+        ),
+      );
+    } else {
+      signatureParts = {
+        algorithmId: signature.algorithmId,
+        keyId: signature.keyId,
+        value: signature.value,
+      };
+    }
+  }
+
+  const validated = validateCryptoPolicy(record.policy, typeof nowIso === "string" ? nowIso : "");
+  if (!validated.ok) {
+    for (const item of validated.issues) {
+      issues.push(issue(`/policy${item.path}`, item.code, item.message));
+    }
+  }
+  if (issues.length > 0 || !validated.ok || signatureParts === undefined) return fail(issues);
+  const policy = validated.value;
+
+  if (
+    policy.issuerKeyId !== signatureParts.keyId
+    || trusted.get(signatureParts.keyId) !== signatureParts.algorithmId
+  ) {
+    return fail([
+      issue(
+        "/signature/keyId",
+        "untrusted_policy_issuer",
+        "the policy is not signed by a trusted issuer key with the algorithm pinned for it",
+      ),
+    ]);
+  }
+
+  let signatureIsValid = false;
+  try {
+    const answer: unknown = verifySignature({
+      payload: cryptoPolicySigningPayload(policy, signatureParts),
+      signature: signatureParts.value,
+      keyId: signatureParts.keyId,
+      algorithmId: signatureParts.algorithmId,
+    });
+    signatureIsValid = answer === true;
+  } catch {
+    signatureIsValid = false;
+  }
+  if (!signatureIsValid) {
+    return fail([issue("/signature/value", "invalid_policy_signature", "the policy signature did not verify")]);
+  }
+
+  if (last !== undefined) {
+    if (policy.policyId !== last.policyId) {
+      return fail([
+        issue("/policy/policyId", "policy_id_mismatch", "policyId differs from the last accepted policy"),
+      ]);
+    }
+    if (policy.policyVersion < last.policyVersion) {
+      return fail([
+        issue("/policy/policyVersion", "policy_rollback", "policyVersion is older than the last accepted policy"),
+      ]);
+    }
+    if (policy.policyVersion === last.policyVersion && canonicalize(policy) !== last.canonicalPolicy) {
+      return fail([
+        issue(
+          "/policy/policyVersion",
+          "policy_version_conflict",
+          "a different policy was already accepted at this policyVersion",
+        ),
+      ]);
+    }
+  }
+
+  VERIFIED_POLICIES.add(policy);
+  return ok(policy as VerifiedCryptoPolicy, {});
+}
+
+/**
+ * The gate every decision goes through: was this exact object accepted, and is
+ * it still inside its validity window? An accepted policy is deeply frozen, so
+ * its structure is not checked again.
+ */
+function requireVerifiedPolicy(policy: unknown, nowIso: unknown): ValidationResult<CryptoPolicy> {
+  if (!isCanonicalTimestamp(nowIso)) {
+    return fail([
+      issue("/nowIso", "invalid_validation_time", "policy validation requires a canonical UTC timestamp"),
+    ]);
+  }
+  if (typeof policy !== "object" || policy === null || !VERIFIED_POLICIES.has(policy)) {
+    return fail([
+      issue("", "policy_not_verified", "the policy was not accepted by acceptCryptoPolicy"),
+    ]);
+  }
+  const accepted = policy as CryptoPolicy;
+  const now = Date.parse(nowIso);
+  if (now < Date.parse(accepted.issuedAt)) {
+    return fail([
+      issue("/issuedAt", "policy_not_yet_valid", "policy is not yet valid at the supplied timestamp"),
+    ]);
+  }
+  if (now >= Date.parse(accepted.expiresAt)) {
+    return fail([issue("/expiresAt", "policy_expired", "policy has expired at the supplied timestamp")]);
+  }
+  return ok(accepted, {});
+}
+
+/** Active, and past its introduction date: the only state new output may use. */
+function isOpenForNewUse(entry: AlgorithmRegistryEntry, nowIso: string): boolean {
+  return entry.status === "active" && Date.parse(nowIso) >= Date.parse(entry.introducedAt);
+}
+
+/**
+ * Validate a {@link CryptoEnvelope} against an accepted
+ * {@link VerifiedCryptoPolicy} and canonical timestamp options.
+ *
+ * Operations:
+ *
+ * - `write`: the envelope must name this exact policy version, and the algorithm
+ *   must be active, introduced, enabled for writes and at or above the floor.
+ * - `read` (the default): the envelope may name this version or an OLDER one of
+ *   the same policy. Its algorithm is always judged by the CURRENT policy, so a
+ *   new version can retire an algorithm without making stored data unreadable.
+ *   A newer version than the reader's policy is refused: the reader is stale.
+ * - `recover`: one last read of data under an emergency-disabled algorithm, so
+ *   that it can be written again under an approved one. The accepted policy must
+ *   list the purpose in `recoveryEnabledPurposes`. Treat what comes out as
+ *   possibly altered: the algorithm that protected it is broken.
+ *
+ * Tier floors in the policy apply to new output, not to reads, because retained
+ * legacy data is below the floor by design. A caller that needs a floor on
+ * reads passes `minimumSecurityTier`.
+ *
+ * `nowIso` is the caller's trusted, skew-adjusted time; an envelope created
+ * after it is refused. `retentionDays` is how long key holders must keep the
+ * key, not a date after which reads stop, so it is not enforced here.
  */
 export function validateCryptoEnvelope(
   raw: unknown,
-  policy: CryptoPolicy,
+  policy: VerifiedCryptoPolicy,
   options: ValidateCryptoEnvelopeOptions,
 ): ValidationResult<CryptoEnvelope> {
   const plain = toPlainRecord(raw);
@@ -781,9 +1198,9 @@ export function validateCryptoEnvelope(
   }
 
   const operation = hasField(opts, "operation") ? opts.operation : "read";
-  if (operation !== "read" && operation !== "write") {
+  if (operation !== "read" && operation !== "write" && operation !== "recover") {
     issues.push(
-      issue("/options/operation", "invalid_operation", 'operation must be "read" or "write"'),
+      issue("/options/operation", "invalid_operation", 'operation must be "read", "write" or "recover"'),
     );
   }
   if (hasField(opts, "expectedPurpose") && !isCryptoPurpose(opts.expectedPurpose)) {
@@ -827,7 +1244,7 @@ export function validateCryptoEnvelope(
     );
   }
 
-  const validatedPolicy = validateCryptoPolicy(policy, typeof nowIso === "string" ? nowIso : "");
+  const validatedPolicy = requireVerifiedPolicy(policy, nowIso);
   if (!validatedPolicy.ok) {
     for (const item of validatedPolicy.issues) {
       issues.push(issue(`/policy${item.path}`, item.code, item.message));
@@ -903,6 +1320,13 @@ export function validateCryptoEnvelope(
   const validCreatedAt = isCanonicalTimestamp(record.createdAt);
   if (!validCreatedAt) {
     issues.push(issue("/createdAt", "invalid_timestamp", "createdAt must be a canonical UTC timestamp"));
+  } else if (
+    isCanonicalTimestamp(nowIso)
+    && Date.parse(record.createdAt as string) > Date.parse(nowIso)
+  ) {
+    issues.push(
+      issue("/createdAt", "envelope_not_yet_valid", "envelope was created after the supplied timestamp"),
+    );
   }
   const hasExpiresAt = hasField(record, "expiresAt");
   const validExpiresAt = hasExpiresAt && isCanonicalTimestamp(record.expiresAt);
@@ -941,27 +1365,37 @@ export function validateCryptoEnvelope(
       ),
     );
   }
-  if (!isNonNegativeInteger(record.payloadBytesLength)) {
+  if (!isPositiveInteger(record.payloadBytesLength)) {
     issues.push(
       issue(
         "/payloadBytesLength",
         "invalid_payload_length",
-        "payloadBytesLength must be a non-negative integer",
+        "payloadBytesLength must be a positive integer",
       ),
     );
   }
 
   if (validatedPolicy.ok && isIdentifier(record.policyId) && isPositiveInteger(record.policyVersion)) {
     const validPolicy = validatedPolicy.value;
-    if (
-      record.policyId !== validPolicy.policyId
-      || record.policyVersion !== validPolicy.policyVersion
-    ) {
+    if (record.policyId !== validPolicy.policyId) {
+      issues.push(
+        issue("/policyId", "policy_id_mismatch", "envelope policyId does not match the accepted policy"),
+      );
+    }
+    if (record.policyVersion > validPolicy.policyVersion) {
+      issues.push(
+        issue(
+          "/policyVersion",
+          "policy_version_unknown",
+          "envelope names a newer policyVersion than the accepted policy",
+        ),
+      );
+    } else if (operation === "write" && record.policyVersion !== validPolicy.policyVersion) {
       issues.push(
         issue(
           "/policyVersion",
           "policy_version_mismatch",
-          "envelope policyId/policyVersion does not match the active policy",
+          "a new envelope must name the accepted policy's own policyVersion",
         ),
       );
     }
@@ -1030,7 +1464,47 @@ export function validateCryptoEnvelope(
           }
         }
 
-        if (entry.status === "disabled_emergency") {
+        if (operation === "recover") {
+          if (entry.status !== "disabled_emergency") {
+            issues.push(
+              issue(
+                "/options/operation",
+                "recovery_not_applicable",
+                `algorithm "${entry.id}" is not emergency-disabled; use an ordinary read`,
+              ),
+            );
+          }
+          if (!isRecoverablePurpose(entry.purpose)) {
+            issues.push(
+              issue(
+                "/purpose",
+                "purpose_not_recoverable",
+                `purpose "${entry.purpose}" proves authenticity and cannot be recovered`,
+              ),
+            );
+          } else if (!(validPolicy.recoveryEnabledPurposes ?? []).includes(entry.purpose)) {
+            issues.push(
+              issue(
+                "/purpose",
+                "recovery_disabled_by_policy",
+                `recovery for purpose "${entry.purpose}" is not enabled by policy`,
+              ),
+            );
+          }
+          if (
+            entry.emergencyDisabledAt !== undefined
+            && validCreatedAt
+            && Date.parse(record.createdAt as string) >= Date.parse(entry.emergencyDisabledAt)
+          ) {
+            issues.push(
+              issue(
+                "/createdAt",
+                "created_after_disablement",
+                `envelope was created after algorithm "${entry.id}" was disabled`,
+              ),
+            );
+          }
+        } else if (entry.status === "disabled_emergency") {
           issues.push(
             issue(
               "/algorithmId",
@@ -1057,6 +1531,19 @@ export function validateCryptoEnvelope(
                 "/algorithmId",
                 "algorithm_not_writable",
                 `algorithm "${entry.id}" has status "${entry.status}" and cannot be used for writes`,
+              ),
+            );
+          }
+          if (
+            entry.status === "active"
+            && isCanonicalTimestamp(nowIso)
+            && !isOpenForNewUse(entry, nowIso)
+          ) {
+            issues.push(
+              issue(
+                "/algorithmId",
+                "algorithm_not_introduced",
+                `algorithm "${entry.id}" may not be used before its introducedAt`,
               ),
             );
           }
@@ -1095,19 +1582,19 @@ export function validateCryptoEnvelope(
               ),
             );
           }
-          if (
-            hasField(opts, "minimumSecurityTier")
-            && isSecurityTier(opts.minimumSecurityTier)
-            && tierRank(entry.securityTier) < tierRank(opts.minimumSecurityTier)
-          ) {
-            issues.push(
-              issue(
-                "/algorithmId",
-                "downgrade_rejected",
-                `algorithm "${entry.id}" (${entry.securityTier}) is below requested minimumSecurityTier`,
-              ),
-            );
-          }
+        }
+        if (
+          operation !== "write"
+          && isSecurityTier(opts.minimumSecurityTier)
+          && tierRank(entry.securityTier) < tierRank(opts.minimumSecurityTier)
+        ) {
+          issues.push(
+            issue(
+              "/algorithmId",
+              "downgrade_rejected",
+              `algorithm "${entry.id}" (${entry.securityTier}) is below requested minimumSecurityTier`,
+            ),
+          );
         }
       }
     }
@@ -1138,16 +1625,16 @@ export function validateCryptoEnvelope(
 /**
  * Select the single approved write algorithm for `purpose` under `policy` at `nowIso`.
  *
- * Refuses `legacy_read_only`, `deprecated`, and `disabled_emergency` algorithms,
- * refuses purposes omitted from `writeEnabledPurposes`, and refuses silent
- * downgrade when a preferred algorithm is emergency-disabled or below the floor.
+ * Refuses purposes omitted from `writeEnabledPurposes`. A preferred algorithm is
+ * the only candidate: when it cannot be used, for any reason, the answer is a
+ * refusal that says why, never a quiet switch to another algorithm.
  */
 export function selectWriteAlgorithm(
-  policy: CryptoPolicy,
+  policy: VerifiedCryptoPolicy,
   purpose: CryptoPurpose,
   nowIso: string,
 ): ValidationResult<AlgorithmRegistryEntry> {
-  const validatedPolicy = validateCryptoPolicy(policy, nowIso);
+  const validatedPolicy = requireVerifiedPolicy(policy, nowIso);
   if (!validatedPolicy.ok) return validatedPolicy;
   const validPolicy = validatedPolicy.value;
 
@@ -1196,10 +1683,16 @@ export function selectWriteAlgorithm(
           ),
         ]);
       }
-      if (preferred.status === "active" && tierRank(preferred.securityTier) >= minRank) {
-        return ok(preferred, {});
+      if (!isOpenForNewUse(preferred, nowIso)) {
+        return fail([
+          issue(
+            "/preferredWriteAlgorithmIds",
+            "algorithm_not_writable",
+            `preferred algorithm "${preferred.id}" is not active at the supplied timestamp`,
+          ),
+        ]);
       }
-      if (preferred.status === "active" && tierRank(preferred.securityTier) < minRank) {
+      if (tierRank(preferred.securityTier) < minRank) {
         return fail([
           issue(
             "/preferredWriteAlgorithmIds",
@@ -1208,12 +1701,13 @@ export function selectWriteAlgorithm(
           ),
         ]);
       }
+      return ok(preferred, {});
     }
   }
 
   const purposeEntries = validPolicy.algorithms.filter((entry) => entry.purpose === purpose);
   const candidates = purposeEntries.filter(
-    (entry) => entry.status === "active" && tierRank(entry.securityTier) >= minRank,
+    (entry) => isOpenForNewUse(entry, nowIso) && tierRank(entry.securityTier) >= minRank,
   );
   if (candidates.length === 0) {
     const hasEmergencyDisabled = purposeEntries.some(
@@ -1245,12 +1739,13 @@ export function selectWriteAlgorithm(
  *
  * Permits `active` and (when `allowLegacyReads` is true) `legacy_read_only`
  * envelopes that pass all structural, policy-version, purpose, and domain
- * separation checks. Always returns `false` on hostile input, expired policy,
- * deprecated, or emergency-disabled algorithms, and never throws.
+ * separation checks. Always returns `false` on hostile input, an unaccepted or
+ * expired policy, deprecated, or emergency-disabled algorithms, and never
+ * throws. It never answers for recovery, which is a separate explicit operation.
  */
 export function canReadEnvelope(
   raw: unknown,
-  policy: CryptoPolicy,
+  policy: VerifiedCryptoPolicy,
   nowIso: string,
 ): boolean {
   return validateCryptoEnvelope(raw, policy, { nowIso, operation: "read" }).ok;
@@ -1262,12 +1757,12 @@ export function canReadEnvelope(
  */
 export function negotiateAlgorithm(
   offeredIds: readonly string[],
-  policy: CryptoPolicy,
+  policy: VerifiedCryptoPolicy,
   purpose: CryptoPurpose,
   nowIso: string,
   options?: NegotiateAlgorithmOptions,
 ): ValidationResult<AlgorithmRegistryEntry> {
-  const validatedPolicy = validateCryptoPolicy(policy, nowIso);
+  const validatedPolicy = requireVerifiedPolicy(policy, nowIso);
   if (!validatedPolicy.ok) return validatedPolicy;
   const validPolicy = validatedPolicy.value;
 
@@ -1432,7 +1927,7 @@ export function negotiateAlgorithm(
     ]);
   }
 
-  const activeMatching = matchingPurpose.filter((entry) => entry.status === "active");
+  const activeMatching = matchingPurpose.filter((entry) => isOpenForNewUse(entry, nowIso));
   if (activeMatching.length === 0) {
     const hasEmergency = matchingPurpose.some((entry) => entry.status === "disabled_emergency");
     return fail([

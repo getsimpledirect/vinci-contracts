@@ -1,3 +1,4 @@
+import { generateKeyPairSync, sign, verify } from "node:crypto";
 import { performance } from "node:perf_hooks";
 import { describe, expect, it } from "vitest";
 import {
@@ -7,8 +8,12 @@ import {
   CRYPTO_POLICY_SCHEMA_META,
   CRYPTO_PURPOSES,
   DEFAULT_SYNTHETIC_CRYPTO_POLICY,
+  RECOVERABLE_PURPOSES,
   SECURITY_TIERS,
+  acceptCryptoPolicy,
   canReadEnvelope,
+  cryptoPolicyRecord,
+  cryptoPolicySigningPayload,
   isAlgorithmStatus,
   isCryptoPurpose,
   isEnvelopeEncodingFormat,
@@ -17,8 +22,10 @@ import {
   selectWriteAlgorithm,
   validateCryptoEnvelope,
   validateCryptoPolicy,
-  type CryptoEnvelope,
+  type AcceptCryptoPolicyOptions,
   type CryptoPolicy,
+  type ValidateCryptoEnvelopeOptions,
+  type VerifiedCryptoPolicy,
 } from "./crypto-agility.ts";
 import { assertSchemaMetaComplete } from "./schema-meta.ts";
 
@@ -47,6 +54,82 @@ function clonePolicy(overrides: Partial<Record<string, unknown>> = {}): Record<s
     ...overrides,
   };
 }
+
+// A real signature scheme, so the tests exercise the bytes that are signed and
+// not a stub's opinion of them. The key is made for this run and used nowhere else.
+const ISSUER = generateKeyPairSync("ed25519");
+const ISSUER_KEY_ID = DEFAULT_SYNTHETIC_CRYPTO_POLICY.issuerKeyId;
+const ISSUER_ALGORITHM = "Ed25519";
+
+function signPolicy(policy: unknown, names: { algorithmId?: string; keyId?: string } = {}) {
+  const signature = {
+    algorithmId: names.algorithmId ?? ISSUER_ALGORITHM,
+    keyId: names.keyId ?? ISSUER_KEY_ID,
+  };
+  const payload = cryptoPolicySigningPayload(policy as CryptoPolicy, signature);
+  return {
+    policy,
+    signature: { ...signature, value: sign(null, payload, ISSUER.privateKey).toString("base64url") },
+  };
+}
+
+function acceptOptions(overrides: Partial<AcceptCryptoPolicyOptions> = {}): AcceptCryptoPolicyOptions {
+  return {
+    nowIso: NOW_ISO,
+    trustedIssuers: [{ keyId: ISSUER_KEY_ID, algorithmId: ISSUER_ALGORITHM }],
+    lastAccepted: null,
+    verifySignature: ({ payload, signature }) =>
+      verify(null, payload, ISSUER.publicKey, Buffer.from(signature, "base64url")),
+    ...overrides,
+  };
+}
+
+/** Sign and accept a policy, as a host would, so a test can act on it. */
+function accepted(policy: unknown): VerifiedCryptoPolicy {
+  const result = acceptCryptoPolicy(signPolicy(policy), acceptOptions());
+  if (!result.ok) throw new Error(`policy not accepted: ${JSON.stringify(result.issues)}`);
+  return result.value;
+}
+
+const BASELINE = accepted(DEFAULT_SYNTHETIC_CRYPTO_POLICY);
+
+function codes(result: { ok: boolean; issues?: readonly { code: string }[] }): string[] {
+  return result.ok ? [] : (result.issues ?? []).map((item) => item.code);
+}
+
+function envelopeCodes(
+  raw: unknown,
+  policy: VerifiedCryptoPolicy,
+  options: Partial<ValidateCryptoEnvelopeOptions> = {},
+): string[] {
+  return codes(validateCryptoEnvelope(raw, policy, { nowIso: NOW_ISO, ...options }));
+}
+
+type Entry = CryptoPolicy["algorithms"][number];
+
+/** The baseline with named algorithms changed, and any other policy fields. */
+function policyWith(
+  changes: Record<string, Partial<Entry>>,
+  overrides: Partial<Record<string, unknown>> = {},
+): VerifiedCryptoPolicy {
+  return accepted(
+    clonePolicy({
+      algorithms: DEFAULT_SYNTHETIC_CRYPTO_POLICY.algorithms.map((a) => ({ ...a, ...changes[a.id] })),
+      ...overrides,
+    }),
+  );
+}
+
+const EMERGENCY = {
+  status: "disabled_emergency",
+  emergencyDisabledAt: "2026-12-05T11:55:00.000Z",
+} as const;
+
+const LEGACY_KEM = {
+  algorithmId: "X25519",
+  domainSeparation: "vinci:kem:x25519:v1",
+  payloadBytesLength: 32,
+} as const;
 
 describe("crypto-agility schemas and baseline fixtures", () => {
   it("satisfies SchemaMeta completeness for policy and envelope schemas", () => {
@@ -81,7 +164,7 @@ describe("crypto-agility schemas and baseline fixtures", () => {
     if (!res.ok) return;
     for (const purpose of CRYPTO_PURPOSES) {
       expect(res.value.algorithms.some((a) => a.purpose === purpose)).toBe(true);
-      const selected = selectWriteAlgorithm(res.value, purpose, NOW_ISO);
+      const selected = selectWriteAlgorithm(BASELINE, purpose, NOW_ISO);
       expect(selected.ok, `expected active write algorithm for ${purpose}`).toBe(true);
     }
   });
@@ -140,24 +223,24 @@ describe("malformed input and hostile-key fail-closed behavior", () => {
     }
 
     expect(
-      validateCryptoEnvelope(null, DEFAULT_SYNTHETIC_CRYPTO_POLICY, { nowIso: NOW_ISO }).ok,
+      validateCryptoEnvelope(null, BASELINE, { nowIso: NOW_ISO }).ok,
     ).toBe(false);
     expect(
-      validateCryptoEnvelope(makeValidEnvelope({ unexpected: "x" }), DEFAULT_SYNTHETIC_CRYPTO_POLICY, {
+      validateCryptoEnvelope(makeValidEnvelope({ unexpected: "x" }), BASELINE, {
         nowIso: NOW_ISO,
       }).ok,
     ).toBe(false);
     expect(
       validateCryptoEnvelope(
         makeValidEnvelope({ payloadBytesLength: 2048 }),
-        DEFAULT_SYNTHETIC_CRYPTO_POLICY,
+        BASELINE,
         { nowIso: NOW_ISO },
       ).ok,
     ).toBe(false);
     expect(
       validateCryptoEnvelope(
         makeValidEnvelope({ payloadDigest: "NOT_HEX" }),
-        DEFAULT_SYNTHETIC_CRYPTO_POLICY,
+        BASELINE,
         { nowIso: NOW_ISO },
       ).ok,
     ).toBe(false);
@@ -170,30 +253,30 @@ describe("malformed input and hostile-key fail-closed behavior", () => {
     const rawWithProto = JSON.parse('{"__proto__":{"polluted":true},"schemaVersion":1}');
     expect(validateCryptoPolicy(rawWithProto, NOW_ISO).ok).toBe(false);
     expect(
-      validateCryptoEnvelope(rawWithProto, DEFAULT_SYNTHETIC_CRYPTO_POLICY, { nowIso: NOW_ISO }).ok,
+      validateCryptoEnvelope(rawWithProto, BASELINE, { nowIso: NOW_ISO }).ok,
     ).toBe(false);
-    expect(canReadEnvelope(rawWithProto, DEFAULT_SYNTHETIC_CRYPTO_POLICY, NOW_ISO)).toBe(false);
+    expect(canReadEnvelope(rawWithProto, BASELINE, NOW_ISO)).toBe(false);
 
     for (const hostileKey of ["__proto__", "constructor", "toString", "valueOf", "hasOwnProperty"]) {
       expect(
         validateCryptoEnvelope(
           makeValidEnvelope({ purpose: hostileKey }),
-          DEFAULT_SYNTHETIC_CRYPTO_POLICY,
+          BASELINE,
           { nowIso: NOW_ISO },
         ).ok,
       ).toBe(false);
       expect(
         validateCryptoEnvelope(
           makeValidEnvelope({ algorithmId: hostileKey }),
-          DEFAULT_SYNTHETIC_CRYPTO_POLICY,
+          BASELINE,
           { nowIso: NOW_ISO },
         ).ok,
       ).toBe(false);
       expect(
-        selectWriteAlgorithm(DEFAULT_SYNTHETIC_CRYPTO_POLICY, hostileKey as never, NOW_ISO).ok,
+        selectWriteAlgorithm(BASELINE, hostileKey as never, NOW_ISO).ok,
       ).toBe(false);
       expect(
-        negotiateAlgorithm([hostileKey], DEFAULT_SYNTHETIC_CRYPTO_POLICY, "kem", NOW_ISO).ok,
+        negotiateAlgorithm([hostileKey], BASELINE, "kem", NOW_ISO).ok,
       ).toBe(false);
       expect(
         validateCryptoPolicy(
@@ -214,7 +297,7 @@ describe("malformed input and hostile-key fail-closed behavior", () => {
         return Reflect.get(target, prop);
       },
     });
-    const result = validateCryptoEnvelope(proxyEnvelope, DEFAULT_SYNTHETIC_CRYPTO_POLICY, {
+    const result = validateCryptoEnvelope(proxyEnvelope, BASELINE, {
       nowIso: NOW_ISO,
       operation: "write",
     });
@@ -231,14 +314,14 @@ describe("unsupported, wrong-purpose, domain separation, and expiry enforcement"
   it("rejects unsupported algorithms across envelope, preferred write, and negotiation", () => {
     const envRes = validateCryptoEnvelope(
       makeValidEnvelope({ algorithmId: "UNKNOWN-KEM-9000" }),
-      DEFAULT_SYNTHETIC_CRYPTO_POLICY,
+      BASELINE,
       { nowIso: NOW_ISO },
     );
     expect(envRes.ok).toBe(false);
     if (!envRes.ok) expect(envRes.issues[0]?.code).toBe("unsupported_algorithm");
 
     expect(
-      negotiateAlgorithm(["UNKNOWN-KEM-9000"], DEFAULT_SYNTHETIC_CRYPTO_POLICY, "kem", NOW_ISO).ok,
+      negotiateAlgorithm(["UNKNOWN-KEM-9000"], BASELINE, "kem", NOW_ISO).ok,
     ).toBe(false);
 
     const badPref = validateCryptoPolicy(
@@ -256,7 +339,7 @@ describe("unsupported, wrong-purpose, domain separation, and expiry enforcement"
         algorithmId: "AES-256-GCM",
         domainSeparation: "vinci:aead:aes256gcm:v1",
       }),
-      DEFAULT_SYNTHETIC_CRYPTO_POLICY,
+      BASELINE,
       { nowIso: NOW_ISO },
     );
     expect(wrongPurpose.ok).toBe(false);
@@ -271,7 +354,7 @@ describe("unsupported, wrong-purpose, domain separation, and expiry enforcement"
       domainSeparation: "vinci:sig:mldsa65:v1",
       payloadBytesLength: 3293,
     });
-    const wrongExpected = validateCryptoEnvelope(sigEnv, DEFAULT_SYNTHETIC_CRYPTO_POLICY, {
+    const wrongExpected = validateCryptoEnvelope(sigEnv, BASELINE, {
       nowIso: NOW_ISO,
       expectedPurpose: "authorization",
     });
@@ -280,7 +363,7 @@ describe("unsupported, wrong-purpose, domain separation, and expiry enforcement"
     // Offering an AEAD algorithm when negotiating KEM fails with wrong_purpose.
     const negWrongPurpose = negotiateAlgorithm(
       ["AES-256-GCM"],
-      DEFAULT_SYNTHETIC_CRYPTO_POLICY,
+      BASELINE,
       "kem",
       NOW_ISO,
     );
@@ -292,7 +375,7 @@ describe("unsupported, wrong-purpose, domain separation, and expiry enforcement"
     // Domain separation mismatch fails closed.
     const wrongDomain = validateCryptoEnvelope(
       makeValidEnvelope({ domainSeparation: "vinci:sig:mldsa65:v1" }),
-      DEFAULT_SYNTHETIC_CRYPTO_POLICY,
+      BASELINE,
       { nowIso: NOW_ISO },
     );
     expect(wrongDomain.ok).toBe(false);
@@ -310,13 +393,13 @@ describe("unsupported, wrong-purpose, domain separation, and expiry enforcement"
     expect(
       canReadEnvelope(
         makeValidEnvelope(),
-        DEFAULT_SYNTHETIC_CRYPTO_POLICY,
+        BASELINE,
         DEFAULT_SYNTHETIC_CRYPTO_POLICY.expiresAt,
       ),
     ).toBe(false);
     expect(
       selectWriteAlgorithm(
-        DEFAULT_SYNTHETIC_CRYPTO_POLICY,
+        BASELINE,
         "kem",
         "2025-12-31T23:59:59.999Z",
       ).ok,
@@ -324,11 +407,21 @@ describe("unsupported, wrong-purpose, domain separation, and expiry enforcement"
     expect(
       negotiateAlgorithm(
         ["X25519-ML-KEM-768"],
-        DEFAULT_SYNTHETIC_CRYPTO_POLICY,
+        BASELINE,
         "kem",
         "2027-06-01T00:00:00.000Z",
       ).ok,
     ).toBe(false);
+
+    // The window is checked at every use, not only at acceptance, and at both
+    // ends. Exact codes: an algorithm's own dates would refuse some of these too.
+    const before = "2025-12-31T23:59:59.999Z";
+    const after = BASELINE.expiresAt;
+    for (const [nowIso, code] of [[before, "policy_not_yet_valid"], [after, "policy_expired"]] as const) {
+      expect(codes(selectWriteAlgorithm(BASELINE, "kem", nowIso))).toEqual([code]);
+      expect(codes(negotiateAlgorithm(["X25519-ML-KEM-768"], BASELINE, "kem", nowIso))).toEqual([code]);
+      expect(envelopeCodes(makeValidEnvelope(), BASELINE, { nowIso })).toContain(code);
+    }
 
     // Envelope expired even though policy is still valid.
     expect(
@@ -337,202 +430,443 @@ describe("unsupported, wrong-purpose, domain separation, and expiry enforcement"
           createdAt: "2026-12-01T00:00:00.000Z",
           expiresAt: "2026-12-05T12:00:00.000Z",
         }),
-        DEFAULT_SYNTHETIC_CRYPTO_POLICY,
+        BASELINE,
         NOW_ISO,
       ),
     ).toBe(false);
   });
 });
 
-describe("downgrade resistance and emergency algorithm disablement", () => {
-  it("rejects classical downgrade attempts in writes and negotiation", () => {
-    // Legacy classical X25519 cannot be written or negotiated when hybrid_pq is required.
-    const writeLegacy = validateCryptoEnvelope(
-      makeValidEnvelope({
-        algorithmId: "X25519",
-        domainSeparation: "vinci:kem:x25519:v1",
-        payloadBytesLength: 32,
-      }),
-      DEFAULT_SYNTHETIC_CRYPTO_POLICY,
-      { nowIso: NOW_ISO, operation: "write" },
-    );
-    expect(writeLegacy.ok).toBe(false);
+describe("accepting a signed policy", () => {
+  it("accepts a policy signed by a trusted issuer and hands back a frozen, usable one", () => {
+    const result = acceptCryptoPolicy(signPolicy(clonePolicy()), acceptOptions());
+    expect(codes(result)).toEqual([]);
+    if (!result.ok) return;
+    expect(result.value).toEqual(DEFAULT_SYNTHETIC_CRYPTO_POLICY);
+    expect(Object.isFrozen(result.value)).toBe(true);
+    expect(Object.isFrozen(result.value.algorithms)).toBe(true);
+    expect(Object.isFrozen(result.value.algorithms[0])).toBe(true);
+    expect(selectWriteAlgorithm(result.value, "kem", NOW_ISO).ok).toBe(true);
+  });
 
-    const negDowngrade = negotiateAlgorithm(
-      ["X25519"],
-      DEFAULT_SYNTHETIC_CRYPTO_POLICY,
-      "kem",
-      NOW_ISO,
-    );
-    expect(negDowngrade.ok).toBe(false);
-
-    // Even if a classical algorithm is active in a custom policy, purposeMinimumTiers rejects it.
-    const policyWithActiveClassical = clonePolicy({
+  it("refuses to act on any policy object it did not accept, however well formed", () => {
+    // The review's probe: floors removed and X25519 made active by the caller.
+    const forged = clonePolicy({
+      minimumSecurityTier: "classical",
+      purposeMinimumTiers: {},
       algorithms: DEFAULT_SYNTHETIC_CRYPTO_POLICY.algorithms.map((a) =>
         a.id === "X25519" ? { ...a, status: "active" } : a,
       ),
-      preferredWriteAlgorithmIds: { kem: "X25519" },
-    }) as unknown as CryptoPolicy;
+    });
+    expect(validateCryptoPolicy(forged, NOW_ISO).ok).toBe(true);
+    const legacyWrite = makeValidEnvelope(LEGACY_KEM);
 
-    expect(selectWriteAlgorithm(policyWithActiveClassical, "kem", NOW_ISO).ok).toBe(false);
-    const negClassicalFloor = negotiateAlgorithm(
-      ["X25519"],
-      policyWithActiveClassical,
-      "kem",
-      NOW_ISO,
-    );
-    expect(negClassicalFloor.ok).toBe(false);
-    if (!negClassicalFloor.ok) {
-      expect(negClassicalFloor.issues[0]?.code).toBe("downgrade_rejected");
+    for (const policy of [forged, { ...BASELINE }, structuredClone(BASELINE), new Proxy(BASELINE, {})]) {
+      const cast = policy as unknown as VerifiedCryptoPolicy;
+      expect(envelopeCodes(legacyWrite, cast, { operation: "write" })).toEqual(["policy_not_verified"]);
+      expect(canReadEnvelope(makeValidEnvelope(), cast, NOW_ISO)).toBe(false);
+      expect(codes(selectWriteAlgorithm(cast, "kem", NOW_ISO))).toEqual(["policy_not_verified"]);
+      expect(codes(negotiateAlgorithm(["X25519"], cast, "kem", NOW_ISO))).toEqual(["policy_not_verified"]);
+    }
+
+    // Control: the same content, signed and accepted, does all of it. The
+    // refusals above are about the missing acceptance and nothing else.
+    const trusted = accepted(forged);
+    expect(envelopeCodes(legacyWrite, trusted, { operation: "write" })).toEqual([]);
+    expect(negotiateAlgorithm(["X25519"], trusted, "kem", NOW_ISO).ok).toBe(true);
+  });
+
+  it("refuses a policy changed after signing, or a signature bound to other names", () => {
+    const signed = signPolicy(clonePolicy());
+    const altered = { ...signed, policy: clonePolicy({ allowLegacyReads: false }) };
+    expect(codes(acceptCryptoPolicy(altered, acceptOptions()))).toEqual(["invalid_policy_signature"]);
+
+    // The algorithm and key id are under the signature: renaming either one,
+    // even to a name the host also trusts, must not verify.
+    const renamed = { ...signed, signature: { ...signed.signature, algorithmId: "Ed25519-other" } };
+    expect(
+      codes(
+        acceptCryptoPolicy(
+          renamed,
+          acceptOptions({ trustedIssuers: [{ keyId: ISSUER_KEY_ID, algorithmId: "Ed25519-other" }] }),
+        ),
+      ),
+    ).toEqual(["invalid_policy_signature"]);
+  });
+
+  it("refuses an unknown issuer, a key used with another algorithm, and a key the policy does not name", () => {
+    const signed = signPolicy(clonePolicy());
+    for (const trustedIssuers of [
+      [{ keyId: "another-issuer", algorithmId: ISSUER_ALGORITHM }],
+      [{ keyId: ISSUER_KEY_ID, algorithmId: "ML-DSA-87" }],
+    ]) {
+      expect(codes(acceptCryptoPolicy(signed, acceptOptions({ trustedIssuers })))).toEqual([
+        "untrusted_policy_issuer",
+      ]);
+    }
+    const otherKey = signPolicy(clonePolicy(), { keyId: "second-issuer" });
+    expect(
+      codes(
+        acceptCryptoPolicy(
+          otherKey,
+          acceptOptions({
+            trustedIssuers: [
+              { keyId: ISSUER_KEY_ID, algorithmId: ISSUER_ALGORITHM },
+              { keyId: "second-issuer", algorithmId: ISSUER_ALGORITHM },
+            ],
+          }),
+        ),
+      ),
+    ).toEqual(["untrusted_policy_issuer"]);
+  });
+
+  it("accepts only an exact true from the verifier", () => {
+    const answers: (() => unknown)[] = [
+      () => false,
+      () => undefined,
+      () => 1,
+      () => "true",
+      () => Promise.resolve(true), // an async verifier must not pass by being truthy
+      () => {
+        throw new Error("verifier failed");
+      },
+    ];
+    for (const answer of answers) {
+      const verifySignature = answer as unknown as AcceptCryptoPolicyOptions["verifySignature"];
+      expect(
+        codes(acceptCryptoPolicy(signPolicy(clonePolicy()), acceptOptions({ verifySignature }))),
+      ).toEqual(["invalid_policy_signature"]);
+    }
+    expect(
+      codes(
+        acceptCryptoPolicy(
+          signPolicy(clonePolicy()),
+          acceptOptions({ verifySignature: undefined as never }),
+        ),
+      ),
+    ).toEqual(["missing_signature_verifier"]);
+  });
+
+  it("refuses an older policy, a different one at the same version, and another policyId", () => {
+    const second = accepted(clonePolicy({ policyVersion: 2 }));
+    const lastAccepted = cryptoPolicyRecord(second);
+    const attempt = (overrides: Partial<Record<string, unknown>>) =>
+      codes(acceptCryptoPolicy(signPolicy(clonePolicy(overrides)), acceptOptions({ lastAccepted })));
+
+    expect(attempt({ policyVersion: 1 })).toEqual(["policy_rollback"]);
+    expect(attempt({ policyVersion: 2, allowLegacyReads: false })).toEqual(["policy_version_conflict"]);
+    expect(attempt({ policyVersion: 3, policyId: "another-policy" })).toEqual(["policy_id_mismatch"]);
+    // Controls: the same policy again after a restart, and the next version.
+    expect(attempt({ policyVersion: 2 })).toEqual([]);
+    expect(attempt({ policyVersion: 3 })).toEqual([]);
+    // The record survives being stored as JSON.
+    const stored = JSON.parse(JSON.stringify(lastAccepted));
+    expect(
+      codes(
+        acceptCryptoPolicy(signPolicy(clonePolicy({ policyVersion: 2 })), acceptOptions({ lastAccepted: stored })),
+      ),
+    ).toEqual([]);
+  });
+
+  it("does not mistake a lost or damaged record for a first use", () => {
+    const record = cryptoPolicyRecord(BASELINE);
+    for (const lastAccepted of [
+      undefined,
+      false,
+      "",
+      {},
+      { ...record, policyVersion: 0 },
+      { ...record, policyId: "" },
+      { ...record, canonicalPolicy: "" },
+    ]) {
+      expect(
+        codes(acceptCryptoPolicy(signPolicy(clonePolicy()), acceptOptions({ lastAccepted: lastAccepted as never }))),
+      ).toEqual(["invalid_last_accepted"]);
     }
   });
 
-  it("refuses emergency-disabled algorithms for reads, writes, and negotiation without silent downgrade", () => {
-    const emergencyPolicy = clonePolicy({
-      policyVersion: 2,
-      algorithms: DEFAULT_SYNTHETIC_CRYPTO_POLICY.algorithms.map((a) =>
-        a.id === "X25519-ML-KEM-768"
-          ? {
-              ...a,
-              status: "disabled_emergency",
-              emergencyDisabledAt: "2026-12-05T11:55:00.000Z",
-            }
-          : a,
-      ),
-    }) as unknown as CryptoPolicy;
-
-    const disabledEnv = makeValidEnvelope({ policyVersion: 2 });
-    expect(canReadEnvelope(disabledEnv, emergencyPolicy, NOW_ISO)).toBe(false);
-
-    // Even archival override must never allow reading an emergency-disabled algorithm.
-    const forcedRead = validateCryptoEnvelope(disabledEnv, emergencyPolicy, {
-      nowIso: NOW_ISO,
-      operation: "read",
-      allowDeprecatedRead: true,
-    });
-    expect(forcedRead.ok).toBe(false);
-    if (!forcedRead.ok) {
-      expect(forcedRead.issues.some((i) => i.code === "emergency_disabled")).toBe(true);
+  it("refuses malformed signed records and options without throwing", () => {
+    const signed = signPolicy(clonePolicy());
+    const signatures: unknown[] = [
+      { ...signed.signature, value: "" },
+      { ...signed.signature, value: "not base64url!" },
+      { ...signed.signature, value: "A".repeat(70_001) },
+      { ...signed.signature, keyId: 7 },
+    ];
+    for (const signature of signatures) {
+      expect(codes(acceptCryptoPolicy({ ...signed, signature }, acceptOptions()))).toEqual([
+        "invalid_signature_encoding",
+      ]);
     }
+    expect(codes(acceptCryptoPolicy({ policy: signed.policy }, acceptOptions()))).toEqual(["invalid_record"]);
+    expect(codes(acceptCryptoPolicy({ ...signed, extra: 1 }, acceptOptions()))).toEqual(["unknown_field"]);
+    expect(codes(acceptCryptoPolicy({ ...signed, signature: { ...signed.signature, extra: 1 } }, acceptOptions())))
+      .toEqual(["unknown_field"]);
+    expect(codes(acceptCryptoPolicy(signed, acceptOptions({ nowIso: "2027-01-01T00:00:00.000Z" }))))
+      .toEqual(["policy_expired"]);
+    const issuer = { keyId: ISSUER_KEY_ID, algorithmId: ISSUER_ALGORITHM };
+    for (const trustedIssuers of [[], null, [issuer, issuer], [{ keyId: ISSUER_KEY_ID }]]) {
+      expect(
+        codes(acceptCryptoPolicy(signed, acceptOptions({ trustedIssuers: trustedIssuers as never }))),
+      ).toEqual(["invalid_trusted_issuers"]);
+    }
+    expect(acceptCryptoPolicy(signed, undefined as never).ok).toBe(false);
+    expect(acceptCryptoPolicy(null, acceptOptions()).ok).toBe(false);
+  });
+});
 
-    // selectWriteAlgorithm refuses rather than silently downgrading away from preferred emergency-disabled algo.
-    const writeSel = selectWriteAlgorithm(emergencyPolicy, "kem", NOW_ISO);
-    expect(writeSel.ok).toBe(false);
-    if (!writeSel.ok) expect(writeSel.issues[0]?.code).toBe("emergency_disabled");
+describe("downgrade resistance and emergency algorithm disablement", () => {
+  it("rejects classical downgrade attempts in writes and negotiation", () => {
+    // Under the baseline X25519 is legacy_read_only, so two separate rules refuse it.
+    const legacy = makeValidEnvelope(LEGACY_KEM);
+    expect(envelopeCodes(legacy, BASELINE, { operation: "write" })).toEqual([
+      "algorithm_not_writable",
+      "downgrade_rejected",
+    ]);
+    expect(codes(negotiateAlgorithm(["X25519"], BASELINE, "kem", NOW_ISO))).toEqual([
+      "algorithm_not_negotiable",
+    ]);
 
-    // Negotiation refuses silent downgrade from emergency-disabled pq/hybrid to an active classical fallback.
-    const permissiveClassicalPolicy = clonePolicy({
-      policyVersion: 2,
-      minimumSecurityTier: "classical",
-      purposeMinimumTiers: {},
-      algorithms: DEFAULT_SYNTHETIC_CRYPTO_POLICY.algorithms.map((a) => {
-        if (a.id === "ML-KEM-768") return { ...a, status: "disabled_emergency" };
-        if (a.id === "X25519") return { ...a, status: "active" };
-        return a;
-      }),
-    }) as unknown as CryptoPolicy;
-
-    const negNoDowngrade = negotiateAlgorithm(
-      ["ML-KEM-768", "X25519"],
-      permissiveClassicalPolicy,
-      "kem",
-      NOW_ISO,
+    // Made active, only the floor is left to refuse it.
+    const classicalActive = policyWith(
+      { X25519: { status: "active" } },
+      { preferredWriteAlgorithmIds: { kem: "X25519" } },
     );
-    expect(negNoDowngrade.ok).toBe(false);
-    if (!negNoDowngrade.ok) {
-      expect(negNoDowngrade.issues[0]?.code).toBe("emergency_disabled");
+    expect(envelopeCodes(legacy, classicalActive, { operation: "write" })).toEqual(["downgrade_rejected"]);
+    expect(codes(selectWriteAlgorithm(classicalActive, "kem", NOW_ISO))).toEqual(["downgrade_rejected"]);
+    expect(codes(negotiateAlgorithm(["X25519"], classicalActive, "kem", NOW_ISO))).toEqual([
+      "downgrade_rejected",
+    ]);
+  });
+
+  it("never negotiates a retired algorithm, even where no floor would refuse it", () => {
+    const noFloor = { minimumSecurityTier: "classical", purposeMinimumTiers: {} };
+    for (const change of [
+      { status: "legacy_read_only" },
+      { status: "deprecated", deprecatedAt: "2026-12-01T00:00:00.000Z" },
+    ] as const) {
+      const policy = policyWith({ X25519: change }, noFloor);
+      expect(codes(negotiateAlgorithm(["X25519"], policy, "kem", NOW_ISO))).toEqual([
+        "algorithm_not_negotiable",
+      ]);
+      const mixed = negotiateAlgorithm(["X25519", "X25519-ML-KEM-768"], policy, "kem", NOW_ISO);
+      expect(mixed.ok && mixed.value.id).toBe("X25519-ML-KEM-768");
+    }
+    const active = policyWith({ X25519: { status: "active" } }, noFloor);
+    expect(negotiateAlgorithm(["X25519"], active, "kem", NOW_ISO).ok).toBe(true);
+  });
+
+  it("refuses emergency-disabled algorithms for reads, writes, and negotiation without silent downgrade", () => {
+    const emergency = policyWith({ "X25519-ML-KEM-768": EMERGENCY }, { policyVersion: 2 });
+    const stored = makeValidEnvelope();
+    expect(canReadEnvelope(stored, emergency, NOW_ISO)).toBe(false);
+    // The archival override is for deprecated algorithms and must not reach this one.
+    expect(envelopeCodes(stored, emergency, { allowDeprecatedRead: true })).toEqual(["emergency_disabled"]);
+    expect(envelopeCodes(makeValidEnvelope({ policyVersion: 2 }), emergency, { operation: "write" })).toEqual([
+      "emergency_disabled",
+    ]);
+    expect(codes(selectWriteAlgorithm(emergency, "kem", NOW_ISO))).toEqual(["emergency_disabled"]);
+
+    // Negotiation refuses to fall from a disabled pq algorithm to an active classical one.
+    const classicalFallback = policyWith(
+      { "ML-KEM-768": EMERGENCY, X25519: { status: "active" } },
+      { minimumSecurityTier: "classical", purposeMinimumTiers: {} },
+    );
+    expect(codes(negotiateAlgorithm(["ML-KEM-768", "X25519"], classicalFallback, "kem", NOW_ISO))).toEqual([
+      "emergency_disabled",
+    ]);
+  });
+
+  it("requires the emergency status and its time to agree", () => {
+    for (const change of [
+      { status: "disabled_emergency" },
+      { status: "active", emergencyDisabledAt: "2026-12-05T11:55:00.000Z" },
+    ]) {
+      const policy = clonePolicy({
+        algorithms: DEFAULT_SYNTHETIC_CRYPTO_POLICY.algorithms.map((a) =>
+          a.id === "ML-KEM-768" ? { ...a, ...change } : a,
+        ),
+      });
+      expect(codes(validateCryptoPolicy(policy, NOW_ISO))).toEqual(["emergency_state_mismatch"]);
     }
   });
 });
 
-describe("reads-first rollout, feature-flag write controls, deprecation, and rollback", () => {
-  it("supports reads-first old/new compatibility and deprecation lifecycle", () => {
-    const legacyKemEnvelope = makeValidEnvelope({
-      envelopeId: "env-legacy-kem",
-      algorithmId: "X25519",
-      domainSeparation: "vinci:kem:x25519:v1",
-      payloadBytesLength: 32,
+describe("recovering data after an emergency disablement", () => {
+  const recovery = { policyVersion: 2, recoveryEnabledPurposes: ["kem"] };
+  const disabled = { "X25519-ML-KEM-768": EMERGENCY };
+
+  it("lets stored data be read once more and written again under an approved algorithm", () => {
+    const policy = policyWith(disabled, { ...recovery, preferredWriteAlgorithmIds: { kem: "ML-KEM-768" } });
+    const stored = makeValidEnvelope();
+
+    // An ordinary read still refuses: recovery is a separate, named step.
+    expect(canReadEnvelope(stored, policy, NOW_ISO)).toBe(false);
+    expect(envelopeCodes(stored, policy, { operation: "recover" })).toEqual([]);
+
+    const replacement = selectWriteAlgorithm(policy, "kem", NOW_ISO);
+    expect(replacement.ok && replacement.value.id).toBe("ML-KEM-768");
+    if (!replacement.ok) return;
+    const rewritten = makeValidEnvelope({
+      envelopeId: "env-rewrapped",
+      algorithmId: replacement.value.id,
+      domainSeparation: replacement.value.domainSeparationTag,
+      policyVersion: 2,
+      createdAt: NOW_ISO,
     });
-    const newKemEnvelope = makeValidEnvelope({
-      envelopeId: "env-hybrid-kem",
-      algorithmId: "X25519-ML-KEM-768",
-      domainSeparation: "vinci:kem:x25519-mlkem768:v1",
-      payloadBytesLength: 1088,
-    });
-
-    // Under reads-first policy, both old legacy_read_only and new active envelopes are readable.
-    expect(canReadEnvelope(legacyKemEnvelope, DEFAULT_SYNTHETIC_CRYPTO_POLICY, NOW_ISO)).toBe(true);
-    expect(canReadEnvelope(newKemEnvelope, DEFAULT_SYNTHETIC_CRYPTO_POLICY, NOW_ISO)).toBe(true);
-
-    // New writes pick hybrid_pq, never legacy_read_only.
-    const selected = selectWriteAlgorithm(DEFAULT_SYNTHETIC_CRYPTO_POLICY, "kem", NOW_ISO);
-    expect(selected.ok).toBe(true);
-    if (selected.ok) expect(selected.value.id).toBe("X25519-ML-KEM-768");
-
-    // Turning off allowLegacyReads blocks legacy_read_only reads.
-    const noLegacyPolicy = clonePolicy({ allowLegacyReads: false }) as unknown as CryptoPolicy;
-    expect(canReadEnvelope(legacyKemEnvelope, noLegacyPolicy, NOW_ISO)).toBe(false);
-    expect(canReadEnvelope(newKemEnvelope, noLegacyPolicy, NOW_ISO)).toBe(true);
-
-    // Moving X25519 to deprecated blocks default reads, allowing only explicit archival recovery.
-    const deprecatedPolicy = clonePolicy({
-      algorithms: DEFAULT_SYNTHETIC_CRYPTO_POLICY.algorithms.map((a) =>
-        a.id === "X25519"
-          ? { ...a, status: "deprecated", deprecatedAt: "2026-12-01T00:00:00.000Z" }
-          : a,
-      ),
-    }) as unknown as CryptoPolicy;
-    expect(canReadEnvelope(legacyKemEnvelope, deprecatedPolicy, NOW_ISO)).toBe(false);
-    expect(
-      validateCryptoEnvelope(legacyKemEnvelope, deprecatedPolicy, {
-        nowIso: NOW_ISO,
-        operation: "read",
-        allowDeprecatedRead: true,
-      }).ok,
-    ).toBe(true);
+    expect(envelopeCodes(rewritten, policy, { operation: "write" })).toEqual([]);
+    expect(canReadEnvelope(rewritten, policy, NOW_ISO)).toBe(true);
   });
 
-  it("supports feature-flag write disablement and rollback with retained readers", () => {
-    // Feature flag disables KEM writes while preserving reads.
-    const writeGatedPolicy = clonePolicy({
-      writeEnabledPurposes: ["signature", "aead", "key_wrap", "kdf", "trust_anchor", "authorization"],
-    }) as unknown as CryptoPolicy;
-    const writeGateRes = selectWriteAlgorithm(writeGatedPolicy, "kem", NOW_ISO);
-    expect(writeGateRes.ok).toBe(false);
-    if (!writeGateRes.ok) expect(writeGateRes.issues[0]?.code).toBe("write_disabled_by_policy");
-    expect(canReadEnvelope(makeValidEnvelope(), writeGatedPolicy, NOW_ISO)).toBe(true);
+  it("stays closed unless the accepted policy opens it for that purpose", () => {
+    const stored = makeValidEnvelope();
+    for (const recoveryEnabledPurposes of [undefined, [], ["aead"]]) {
+      const policy = policyWith(disabled, {
+        policyVersion: 2,
+        ...(recoveryEnabledPurposes === undefined ? {} : { recoveryEnabledPurposes }),
+      });
+      expect(envelopeCodes(stored, policy, { operation: "recover" })).toEqual(["recovery_disabled_by_policy"]);
+    }
+  });
 
-    // Rollback scenario: writer flips preferred KEM from ML-KEM-768 back to X25519-ML-KEM-768,
-    // retaining ML-KEM-768 as legacy_read_only so envelopes written before rollback remain readable.
-    const rolledBackPolicy = clonePolicy({
-      policyVersion: 3,
-      preferredWriteAlgorithmIds: {
-        ...DEFAULT_SYNTHETIC_CRYPTO_POLICY.preferredWriteAlgorithmIds,
-        kem: "X25519-ML-KEM-768",
-      },
-      algorithms: DEFAULT_SYNTHETIC_CRYPTO_POLICY.algorithms.map((a) =>
-        a.id === "ML-KEM-768" ? { ...a, status: "legacy_read_only" } : a,
-      ),
-    }) as unknown as CryptoPolicy;
+  it("is not a way around the other read rules", () => {
+    const policy = policyWith(disabled, recovery);
+    const recover = { operation: "recover" } as const;
+    expect(envelopeCodes(makeValidEnvelope(LEGACY_KEM), policy, recover)).toEqual(["recovery_not_applicable"]);
+    expect(envelopeCodes(makeValidEnvelope({ createdAt: EMERGENCY.emergencyDisabledAt }), policy, recover))
+      .toEqual(["created_after_disablement"]);
+    expect(envelopeCodes(makeValidEnvelope({ expiresAt: NOW_ISO }), policy, recover)).toEqual(["envelope_expired"]);
+    expect(envelopeCodes(makeValidEnvelope({ domainSeparation: "vinci:kem:x25519:v1" }), policy, recover))
+      .toEqual(["domain_separation_mismatch"]);
+    expect(envelopeCodes(makeValidEnvelope(), policy, { ...recover, minimumSecurityTier: "pq" }))
+      .toEqual(["downgrade_rejected"]);
+  });
 
-    const writeAfterRollback = selectWriteAlgorithm(rolledBackPolicy, "kem", NOW_ISO);
-    expect(writeAfterRollback.ok).toBe(true);
-    if (writeAfterRollback.ok) expect(writeAfterRollback.value.id).toBe("X25519-ML-KEM-768");
+  it("never recovers a signature, trust anchor or authorization", () => {
+    expect(RECOVERABLE_PURPOSES).toEqual(["kem", "aead", "key_wrap", "kdf"]);
+    for (const purpose of ["signature", "trust_anchor", "authorization"]) {
+      expect(codes(validateCryptoPolicy(clonePolicy({ recoveryEnabledPurposes: [purpose] }), NOW_ISO)))
+        .toEqual(["purpose_not_recoverable"]);
+    }
+    expect(codes(validateCryptoPolicy(clonePolicy({ recoveryEnabledPurposes: "kem" }), NOW_ISO)))
+      .toEqual(["invalid_array"]);
+    expect(codes(validateCryptoPolicy(clonePolicy({ recoveryEnabledPurposes: ["kem", "kem"] }), NOW_ISO)))
+      .toEqual(["duplicate_purpose"]);
 
-    const preRollbackPqEnvelope: CryptoEnvelope = {
-      schemaVersion: 1,
-      envelopeId: "env-pre-rollback-pq",
-      purpose: "kem",
-      algorithmId: "ML-KEM-768",
-      keyId: "key-synthetic-2",
-      policyId: DEFAULT_SYNTHETIC_CRYPTO_POLICY.policyId,
-      policyVersion: 3,
-      domainSeparation: "vinci:kem:mlkem768:v1",
-      createdAt: "2026-12-05T11:45:00.000Z",
-      encodingFormat: "synthetic-v1",
-      payloadBytesLength: 1088,
-    };
-    expect(canReadEnvelope(preRollbackPqEnvelope, rolledBackPolicy, NOW_ISO)).toBe(true);
+    const policy = policyWith({ "ML-DSA-65": EMERGENCY }, recovery);
+    const signature = makeValidEnvelope({
+      purpose: "signature",
+      algorithmId: "ML-DSA-65",
+      domainSeparation: "vinci:sig:mldsa65:v1",
+      payloadBytesLength: 3309,
+    });
+    expect(envelopeCodes(signature, policy, { operation: "recover" })).toEqual(["purpose_not_recoverable"]);
+  });
+});
+
+describe("reads-first rollout, feature-flag write controls, deprecation, and rollback", () => {
+  it("keeps stored data readable across policy versions", () => {
+    // Written under version 1 and NOT re-stamped: what is really on disk after an upgrade.
+    const writtenUnderV1 = makeValidEnvelope({ algorithmId: "ML-KEM-768", domainSeparation: "vinci:kem:mlkem768:v1" });
+    expect(envelopeCodes(writtenUnderV1, BASELINE, { operation: "write" })).toEqual([]);
+
+    const v3 = policyWith({ "ML-KEM-768": { status: "legacy_read_only" } }, { policyVersion: 3 });
+    expect(canReadEnvelope(writtenUnderV1, v3, NOW_ISO)).toBe(true);
+    expect(canReadEnvelope(makeValidEnvelope(LEGACY_KEM), v3, NOW_ISO)).toBe(true);
+
+    // The CURRENT policy judges the algorithm: an old version number buys nothing.
+    const closed = policyWith(
+      { "ML-KEM-768": { status: "legacy_read_only" } },
+      { policyVersion: 3, allowLegacyReads: false },
+    );
+    expect(envelopeCodes(writtenUnderV1, closed)).toEqual(["legacy_reads_disabled"]);
+  });
+
+  it("refuses an old version on writes, a newer version anywhere, and another policy's envelope", () => {
+    const v2 = policyWith({}, { policyVersion: 2 });
+    expect(envelopeCodes(makeValidEnvelope(), v2, { operation: "write" })).toEqual(["policy_version_mismatch"]);
+    const newer = makeValidEnvelope({ policyVersion: 3 });
+    expect(envelopeCodes(newer, v2)).toEqual(["policy_version_unknown"]);
+    expect(envelopeCodes(newer, v2, { operation: "write" })).toEqual(["policy_version_unknown"]);
+    expect(envelopeCodes(makeValidEnvelope({ policyId: "another-policy" }), v2)).toEqual(["policy_id_mismatch"]);
+  });
+
+  it("supports reads-first old/new compatibility and deprecation lifecycle", () => {
+    const legacyKemEnvelope = makeValidEnvelope({ envelopeId: "env-legacy-kem", ...LEGACY_KEM });
+    const newKemEnvelope = makeValidEnvelope({ envelopeId: "env-hybrid-kem" });
+
+    // The kem floor is hybrid_pq, and it does not block reading older data...
+    expect(canReadEnvelope(legacyKemEnvelope, BASELINE, NOW_ISO)).toBe(true);
+    expect(canReadEnvelope(newKemEnvelope, BASELINE, NOW_ISO)).toBe(true);
+    // ...unless the caller asks for a floor on this read.
+    expect(envelopeCodes(legacyKemEnvelope, BASELINE, { minimumSecurityTier: "hybrid_pq" })).toEqual([
+      "downgrade_rejected",
+    ]);
+
+    const selected = selectWriteAlgorithm(BASELINE, "kem", NOW_ISO);
+    expect(selected.ok && selected.value.id).toBe("X25519-ML-KEM-768");
+
+    const noLegacyPolicy = policyWith({}, { allowLegacyReads: false });
+    expect(envelopeCodes(legacyKemEnvelope, noLegacyPolicy)).toEqual(["legacy_reads_disabled"]);
+    expect(canReadEnvelope(newKemEnvelope, noLegacyPolicy, NOW_ISO)).toBe(true);
+
+    const deprecatedPolicy = policyWith({
+      X25519: { status: "deprecated", deprecatedAt: "2026-12-01T00:00:00.000Z" },
+    });
+    expect(envelopeCodes(legacyKemEnvelope, deprecatedPolicy)).toEqual(["algorithm_deprecated"]);
+    expect(envelopeCodes(legacyKemEnvelope, deprecatedPolicy, { allowDeprecatedRead: true })).toEqual([]);
+  });
+
+  it("stops new writes by feature flag while reads go on", () => {
+    const writeGated = policyWith({}, { writeEnabledPurposes: ["signature", "aead"] });
+    expect(codes(selectWriteAlgorithm(writeGated, "kem", NOW_ISO))).toEqual(["write_disabled_by_policy"]);
+    expect(envelopeCodes(makeValidEnvelope(), writeGated, { operation: "write" })).toEqual([
+      "write_disabled_by_policy",
+    ]);
+    expect(canReadEnvelope(makeValidEnvelope(), writeGated, NOW_ISO)).toBe(true);
+  });
+
+  it("refuses a preferred algorithm it cannot use instead of quietly choosing another", () => {
+    // X25519-ML-KEM-768 stays active, so a fall-through would have had somewhere to go.
+    const preferred = { preferredWriteAlgorithmIds: { kem: "ML-KEM-768" } };
+    for (const change of [
+      { status: "legacy_read_only" },
+      { status: "deprecated" },
+      { introducedAt: "2026-12-05T12:00:00.001Z" },
+    ] as const) {
+      const policy = policyWith({ "ML-KEM-768": change }, preferred);
+      expect(codes(selectWriteAlgorithm(policy, "kem", NOW_ISO))).toEqual(["algorithm_not_writable"]);
+    }
+    const usable = selectWriteAlgorithm(policyWith({}, preferred), "kem", NOW_ISO);
+    expect(usable.ok && usable.value.id).toBe("ML-KEM-768");
+  });
+
+  it("does not use an algorithm before its introduction date", () => {
+    const at = (introducedAt: string) =>
+      policyWith({ "ML-KEM-768": { introducedAt } }, { preferredWriteAlgorithmIds: {} });
+    const envelope = makeValidEnvelope({ algorithmId: "ML-KEM-768", domainSeparation: "vinci:kem:mlkem768:v1" });
+
+    const early = at("2026-12-05T12:00:00.001Z");
+    expect(envelopeCodes(envelope, early, { operation: "write" })).toEqual(["algorithm_not_introduced"]);
+    expect(codes(negotiateAlgorithm(["ML-KEM-768"], early, "kem", NOW_ISO))).toEqual(["algorithm_not_negotiable"]);
+    const other = selectWriteAlgorithm(early, "kem", NOW_ISO);
+    expect(other.ok && other.value.id).toBe("X25519-ML-KEM-768");
+
+    const onTime = at(NOW_ISO);
+    expect(envelopeCodes(envelope, onTime, { operation: "write" })).toEqual([]);
+    expect(negotiateAlgorithm(["ML-KEM-768"], onTime, "kem", NOW_ISO).ok).toBe(true);
+    const strongest = selectWriteAlgorithm(onTime, "kem", NOW_ISO);
+    expect(strongest.ok && strongest.value.id).toBe("ML-KEM-768");
+  });
+
+  it("refuses an envelope from the future or with an empty payload", () => {
+    expect(envelopeCodes(makeValidEnvelope({ createdAt: "2026-12-05T12:00:00.001Z" }), BASELINE)).toEqual([
+      "envelope_not_yet_valid",
+    ]);
+    expect(envelopeCodes(makeValidEnvelope({ createdAt: NOW_ISO }), BASELINE)).toEqual([]);
+    expect(envelopeCodes(makeValidEnvelope({ payloadBytesLength: 0 }), BASELINE)).toEqual([
+      "invalid_payload_length",
+    ]);
   });
 });
 
@@ -541,7 +875,7 @@ describe("performance budget", () => {
     const env = makeValidEnvelope();
     const start = performance.now();
     for (let i = 0; i < 1_000; i += 1) {
-      const res = validateCryptoEnvelope(env, DEFAULT_SYNTHETIC_CRYPTO_POLICY, {
+      const res = validateCryptoEnvelope(env, BASELINE, {
         nowIso: NOW_ISO,
         operation: "write",
       });

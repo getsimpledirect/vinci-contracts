@@ -68,16 +68,40 @@ A single algorithm identifier or key must never span multiple security roles. Ev
    - Registry entries carry `retentionDays` and `introducedAt` so retired algorithms in `legacy_read_only` retain decryption/verification keys for historical records (receipts, audit logs, stored artifacts) across the documented retention window without allowing new writes.
 3. **Authenticated Policy Versioning & Expiry (`policyId`, `policyVersion`, `issuedAt`, `expiresAt`, `issuerKeyId`):**
    - Every `CryptoPolicy` carries a monotonic integer `policyVersion`, `issuedAt`, `expiresAt` (exclusive upper bound: `nowIso >= expiresAt` fails closed with `policy_expired`), `issuerKeyId`, and `minimumSecurityTier` (plus optional `purposeMinimumTiers`).
-   - Envelopes pin both `policyId` and `policyVersion`; cross-policy or stale-policy mismatches fail closed.
-   - Actual cryptographic verification of policy signatures is performed by the host/consumer against a trusted `trust_anchor` key (`PLAT-132`) before trusting the `CryptoPolicy` object.
+   - Envelopes record the `policyId` and `policyVersion` they were written under. A **write** must name the accepted policy's own version. A **read** accepts that version or an older one of the same policy, and judges the algorithm by the **current** policy, so a new version can retire an algorithm without making stored data unreadable. An envelope naming a newer version than the reader holds is refused (`policy_version_unknown`): the reader is stale.
+   - **Only an accepted policy can decide anything.** `acceptCryptoPolicy(signedPolicy, options)` is the single way to obtain a `VerifiedCryptoPolicy`. `validateCryptoEnvelope`, `canReadEnvelope`, `selectWriteAlgorithm` and `negotiateAlgorithm` refuse every other object, including an exact copy, with `policy_not_verified`. `validateCryptoPolicy` checks shape and dates only.
+   - The host supplies the signature check (`verifySignature`, from a maintained library) and the trusted issuers, each pinned to one algorithm. The signed bytes cover a domain prefix, the policy, and the signature's own algorithm and key id. Anything but a synchronous, exact `true` refuses, so an async-only library (WebCrypto, for example) needs its own step before this one; that is open for `PLAT-132`.
+   - **No rollback.** The host passes in the record of the last accepted policy. An older version is refused (`policy_rollback`), as is a different policy at the same version (`policy_version_conflict`) or under another `policyId` (`policy_id_mismatch`). First use must be stated as `null`; a missing record is refused. The host must store `cryptoPolicyRecord(policy)` durably before it uses the policy. This module cannot detect a host that loses or resets that record.
+   - Acceptance is remembered per process and per installed copy of the package. A policy is accepted again after a restart, and two installed copies do not share acceptances; both cases refuse rather than pass.
 4. **Four-State Algorithm Lifecycle (`ALGORITHM_STATUSES`):**
    - `active`: Permitted for new writes (`selectWriteAlgorithm`), inbound negotiation (`negotiateAlgorithm`), and reads (`canReadEnvelope`).
    - `legacy_read_only`: **Forbidden** for new writes and outbound/inbound negotiation; **permitted for reads** when `policy.allowLegacyReads === true` and within a valid non-expired policy.
    - `deprecated`: **Forbidden** for new writes and negotiation; **refused by default for reads** (`canReadEnvelope` returns `false`). Only explicit archival recovery (`validateCryptoEnvelope(..., { allowDeprecatedRead: true })`) may inspect it, and even then only if not emergency-disabled.
-   - `disabled_emergency`: **Immediately refused for ALL operations** (writes, reads, and negotiation) with zero override flags.
+   - `disabled_emergency`: **Refused for writes, negotiation and every ordinary read**; `allowDeprecatedRead` does not reach it. `emergencyDisabledAt` must be present exactly when this status is set. The only way to stored data is the recovery step in 2.4.
+   - `introducedAt` is enforced for new use: an `active` algorithm cannot be written, selected or negotiated before that date. `retentionDays` is a duty on key holders to keep the key that long; it is **not** a date after which reads stop, and this module does not enforce it.
+   - Tier floors apply to new output, not to reads, because retained legacy data is below the floor by design. A caller that needs a floor on a read passes `minimumSecurityTier`.
 5. **Emergency Algorithm Disablement Without Silent Downgrade:**
    - Moving an algorithm to `disabled_emergency` in a bumped `policyVersion` blocks reads, writes, and negotiation for that algorithm immediately.
    - **Anti-downgrade invariant:** Neither `selectWriteAlgorithm` nor `negotiateAlgorithm` ever silently falls back to a lower `SecurityTier` (`classical < hybrid_pq < pq`) or to a `legacy_read_only` algorithm when an expected/offered algorithm is `disabled_emergency` or when offered candidates fall below `minimumSecurityTier` (or `purposeMinimumTiers[purpose]`). Failure is explicit and fail-closed (`emergency_disabled` / `downgrade_rejected`).
+   - A preferred write algorithm is the only candidate. If it is retired or not yet introduced, `selectWriteAlgorithm` refuses (`algorithm_not_writable`) and does not choose another.
+
+### 2.4 Recovery After an Emergency Disablement
+
+Disabling an algorithm must not lose the data already stored under it. `validateCryptoEnvelope(..., { operation: "recover" })` allows one last read so that the data can be written again under an approved algorithm.
+
+It is open only when all of these hold: the accepted policy lists the purpose in `recoveryEnabledPurposes` (absent means none); the algorithm is `disabled_emergency`; the purpose is `kem`, `aead`, `key_wrap` or `kdf`; and the envelope says it was created before `emergencyDisabledAt`. `canReadEnvelope` never answers for recovery.
+
+Procedure:
+
+1. Issue a new policy version that disables the algorithm, names an approved `preferredWriteAlgorithmIds` entry for the purpose, and lists the purpose in `recoveryEnabledPurposes`.
+2. In a dedicated job, not in the request path, check each stored envelope with `operation: "recover"`, decrypt it, and write it again under the algorithm from `selectWriteAlgorithm`. Keep the old record until the new one has been read back.
+3. Issue a further policy version without `recoveryEnabledPurposes`. Recovery is then closed again.
+
+Limits, stated plainly:
+
+- **Recovered data may have been altered or already read by others.** The algorithm that protected it is broken. Check it against an independent record (a digest or a source system) where one exists, and replace any secret it contained.
+- `createdAt` is not authenticated by this module. The check stops honest late writers, not an attacker who backdates an envelope.
+- **Signatures, trust anchors and authorizations are never recoverable.** A signature by a broken algorithm proves nothing, and signing the record again would only hide that. Evidence that must outlive an algorithm needs a second signature or an independent timestamp made *before* the break; that design belongs to `PLAT-132`.
 
 ---
 
@@ -95,7 +119,8 @@ Migrations across Contracts, Platform, Relay, CLI, Vero/Work, Chat, and Mobile f
 3. **Stage 3 — Retained Readers & Rollback:**
    - If a newly activated PQ/hybrid writer causes operational or interoperability issues, **rollback disables the new writer flag** (moving `preferredWriteAlgorithmIds[purpose]` back to an approved `active` algorithm that still satisfies `minimumSecurityTier`, or pausing writes for that purpose if no compliant `active` algorithm remains) **while keeping the newer algorithm in `legacy_read_only`**.
    - Retaining the newer reader ensures envelopes already emitted before rollback remain readable without data loss or re-encryption panic.
-   - Only if the algorithm itself is cryptographically broken does an operator transition it to `disabled_emergency` (accepting immediate read/write refusal rather than silent downgrade).
+   - Only if the algorithm itself is cryptographically broken does an operator transition it to `disabled_emergency`. Writes and ordinary reads then stop at once, and stored data is moved with the recovery step in 2.4.
+   - A rollback is always a **new, higher** `policyVersion` with the earlier settings. Re-issuing an old version is refused as `policy_rollback`.
 
 ---
 

@@ -33,6 +33,15 @@ const packages = readdirSync(join(root, "packages"))
   }));
 const packageDirs = new Map(packages.map(({ dir, name }) => [name, dir]));
 
+// The crypto-agility guards act only on a policy that acceptCryptoPolicy
+// accepted in this process, so their controls need one. Same URL as the probe
+// loop uses, hence the same module instance. Undefined when the package is not
+// built, which the loop below reports as a failure of its own.
+const contractsEntry = join(root, "packages", "contracts", "dist", "index.js");
+const contractsModule = existsSync(contractsEntry)
+  ? await import(pathToFileURL(contractsEntry).href)
+  : undefined;
+
 /**
  * Hostile shapes, one per way a validator reaches for a key.
  *
@@ -1677,6 +1686,26 @@ const AUTHORITY_GUARDS = [
         },
       ],
     };
+    const signed = (policy) => ({
+      policy,
+      signature: { algorithmId: "ML-DSA-87", keyId: "synthetic-issuer-key-1", value: "c3ludGhldGlj" },
+    });
+    // Says yes to everything: what is probed here is the handling around the
+    // signature check. Real signatures are exercised in crypto-agility.test.ts.
+    const acceptOptions = {
+      nowIso,
+      trustedIssuers: [{ keyId: "synthetic-issuer-key-1", algorithmId: "ML-DSA-87" }],
+      lastAccepted: null,
+      verifySignature: () => true,
+    };
+    const accept = (changes = {}) => {
+      const result = contractsModule?.acceptCryptoPolicy(
+        signed({ ...syntheticPolicy, ...changes }),
+        acceptOptions,
+      );
+      return result?.ok ? result.value : undefined;
+    };
+    const policy = accept();
     const validEnvelope = {
       schemaVersion: 1,
       envelopeId: "env-1",
@@ -1700,13 +1729,53 @@ const AUTHORITY_GUARDS = [
     return [
       {
         pkg: "@getsimpledirect/vinci-contracts",
+        export: "acceptCryptoPolicy",
+        label: "acceptCryptoPolicy(hostile signed policy, options).ok",
+        call: (fn, hostile) => fn(hostile, acceptOptions).ok,
+        control: (fn) =>
+          fn(signed(syntheticPolicy), acceptOptions).ok === true
+          && fn(signed({ ...syntheticPolicy, issuerKeyId: "another" }), acceptOptions).ok === false,
+      },
+      {
+        pkg: "@getsimpledirect/vinci-contracts",
+        export: "acceptCryptoPolicy",
+        label: "acceptCryptoPolicy(signed policy, hostile options).ok",
+        call: (fn, hostile) => fn(signed(syntheticPolicy), hostile).ok,
+        control: (fn) =>
+          fn(signed(syntheticPolicy), acceptOptions).ok === true
+          && fn(signed(syntheticPolicy), { ...acceptOptions, trustedIssuers: [] }).ok === false,
+      },
+      {
+        pkg: "@getsimpledirect/vinci-contracts",
+        export: "acceptCryptoPolicy",
+        label: "acceptCryptoPolicy(signed policy, hostile lastAccepted).ok",
+        call: (fn, hostile) => fn(signed(syntheticPolicy), { ...acceptOptions, lastAccepted: hostile }).ok,
+        control: (fn) =>
+          fn(signed(syntheticPolicy), acceptOptions).ok === true
+          && fn(signed(syntheticPolicy), {
+            ...acceptOptions,
+            lastAccepted: { policyId: syntheticPolicy.policyId, policyVersion: 2, canonicalPolicy: "{}" },
+          }).ok === false,
+      },
+      {
+        pkg: "@getsimpledirect/vinci-contracts",
+        export: "acceptCryptoPolicy",
+        label: "acceptCryptoPolicy(signed policy, hostile verifier answer).ok",
+        call: (fn, hostile) =>
+          fn(signed(syntheticPolicy), { ...acceptOptions, verifySignature: () => hostile }).ok,
+        control: (fn) =>
+          fn(signed(syntheticPolicy), acceptOptions).ok === true
+          && fn(signed(syntheticPolicy), { ...acceptOptions, verifySignature: () => 1 }).ok === false,
+      },
+      {
+        pkg: "@getsimpledirect/vinci-contracts",
         export: "canReadEnvelope",
         label: "canReadEnvelope(hostile envelope, policy, nowIso)",
-        call: (fn, hostile) => fn(hostile, syntheticPolicy, nowIso),
+        call: (fn, hostile) => fn(hostile, policy, nowIso),
         control: (fn) =>
-          fn(validEnvelope, syntheticPolicy, nowIso) === true
-          && fn(legacyEnvelope, syntheticPolicy, nowIso) === true
-          && fn(validEnvelope, { ...syntheticPolicy, expiresAt: "2026-12-05T12:00:00.000Z" }, nowIso) === false,
+          fn(validEnvelope, policy, nowIso) === true
+          && fn(legacyEnvelope, policy, nowIso) === true
+          && fn({ ...validEnvelope, algorithmId: "X25519" }, policy, nowIso) === false,
       },
       {
         pkg: "@getsimpledirect/vinci-contracts",
@@ -1714,17 +1783,17 @@ const AUTHORITY_GUARDS = [
         label: "canReadEnvelope(envelope, hostile policy, nowIso)",
         call: (fn, hostile) => fn(validEnvelope, hostile, nowIso),
         control: (fn) =>
-          fn(validEnvelope, syntheticPolicy, nowIso) === true
-          && fn(legacyEnvelope, { ...syntheticPolicy, allowLegacyReads: false }, nowIso) === false,
+          fn(validEnvelope, policy, nowIso) === true
+          && fn(legacyEnvelope, accept({ allowLegacyReads: false }), nowIso) === false,
       },
       {
         pkg: "@getsimpledirect/vinci-contracts",
         export: "canReadEnvelope",
         label: "canReadEnvelope(envelope, policy, hostile nowIso)",
-        call: (fn, hostile) => fn(validEnvelope, syntheticPolicy, hostile),
+        call: (fn, hostile) => fn(validEnvelope, policy, hostile),
         control: (fn) =>
-          fn(validEnvelope, syntheticPolicy, nowIso) === true
-          && fn(validEnvelope, syntheticPolicy, "2027-01-01T00:00:00.000Z") === false,
+          fn(validEnvelope, policy, nowIso) === true
+          && fn(validEnvelope, policy, "2027-01-01T00:00:00.000Z") === false,
       },
       {
         pkg: "@getsimpledirect/vinci-contracts",
@@ -1732,35 +1801,35 @@ const AUTHORITY_GUARDS = [
         label: "selectWriteAlgorithm(hostile policy, 'kem', nowIso).ok",
         call: (fn, hostile) => fn(hostile, "kem", nowIso).ok,
         control: (fn) =>
-          fn(syntheticPolicy, "kem", nowIso).ok === true
-          && fn({ ...syntheticPolicy, writeEnabledPurposes: [] }, "kem", nowIso).ok === false,
+          fn(policy, "kem", nowIso).ok === true
+          && fn(accept({ writeEnabledPurposes: [] }), "kem", nowIso).ok === false,
       },
       {
         pkg: "@getsimpledirect/vinci-contracts",
         export: "selectWriteAlgorithm",
         label: "selectWriteAlgorithm(policy, hostile purpose, nowIso).ok",
-        call: (fn, hostile) => fn(syntheticPolicy, hostile, nowIso).ok,
+        call: (fn, hostile) => fn(policy, hostile, nowIso).ok,
         control: (fn) =>
-          fn(syntheticPolicy, "kem", nowIso).ok === true
-          && fn(syntheticPolicy, "aead", nowIso).ok === false,
+          fn(policy, "kem", nowIso).ok === true
+          && fn(policy, "aead", nowIso).ok === false,
       },
       {
         pkg: "@getsimpledirect/vinci-contracts",
         export: "selectWriteAlgorithm",
         label: "selectWriteAlgorithm(policy, 'kem', hostile nowIso).ok",
-        call: (fn, hostile) => fn(syntheticPolicy, "kem", hostile).ok,
+        call: (fn, hostile) => fn(policy, "kem", hostile).ok,
         control: (fn) =>
-          fn(syntheticPolicy, "kem", nowIso).ok === true
-          && fn(syntheticPolicy, "kem", "2027-01-01T00:00:00.000Z").ok === false,
+          fn(policy, "kem", nowIso).ok === true
+          && fn(policy, "kem", "2027-01-01T00:00:00.000Z").ok === false,
       },
       {
         pkg: "@getsimpledirect/vinci-contracts",
         export: "negotiateAlgorithm",
         label: "negotiateAlgorithm(hostile offeredIds, policy, 'kem', nowIso).ok",
-        call: (fn, hostile) => fn(hostile, syntheticPolicy, "kem", nowIso).ok,
+        call: (fn, hostile) => fn(hostile, policy, "kem", nowIso).ok,
         control: (fn) =>
-          fn(["X25519-ML-KEM-768", "X25519"], syntheticPolicy, "kem", nowIso).ok === true
-          && fn(["X25519"], syntheticPolicy, "kem", nowIso).ok === false,
+          fn(["X25519-ML-KEM-768", "X25519"], policy, "kem", nowIso).ok === true
+          && fn(["X25519"], policy, "kem", nowIso).ok === false,
       },
       {
         pkg: "@getsimpledirect/vinci-contracts",
@@ -1768,26 +1837,26 @@ const AUTHORITY_GUARDS = [
         label: "negotiateAlgorithm(offeredIds, hostile policy, 'kem', nowIso).ok",
         call: (fn, hostile) => fn(["X25519-ML-KEM-768"], hostile, "kem", nowIso).ok,
         control: (fn) =>
-          fn(["X25519-ML-KEM-768"], syntheticPolicy, "kem", nowIso).ok === true
-          && fn(["X25519-ML-KEM-768"], { ...syntheticPolicy, minimumSecurityTier: "pq" }, "kem", nowIso).ok === false,
+          fn(["X25519-ML-KEM-768"], policy, "kem", nowIso).ok === true
+          && fn(["X25519-ML-KEM-768"], accept({ minimumSecurityTier: "pq" }), "kem", nowIso).ok === false,
       },
       {
         pkg: "@getsimpledirect/vinci-contracts",
         export: "negotiateAlgorithm",
         label: "negotiateAlgorithm(offeredIds, policy, hostile purpose, nowIso).ok",
-        call: (fn, hostile) => fn(["X25519-ML-KEM-768"], syntheticPolicy, hostile, nowIso).ok,
+        call: (fn, hostile) => fn(["X25519-ML-KEM-768"], policy, hostile, nowIso).ok,
         control: (fn) =>
-          fn(["X25519-ML-KEM-768"], syntheticPolicy, "kem", nowIso).ok === true
-          && fn(["X25519-ML-KEM-768"], syntheticPolicy, "signature", nowIso).ok === false,
+          fn(["X25519-ML-KEM-768"], policy, "kem", nowIso).ok === true
+          && fn(["X25519-ML-KEM-768"], policy, "signature", nowIso).ok === false,
       },
       {
         pkg: "@getsimpledirect/vinci-contracts",
         export: "negotiateAlgorithm",
         label: "negotiateAlgorithm(offeredIds, policy, 'kem', hostile nowIso).ok",
-        call: (fn, hostile) => fn(["X25519-ML-KEM-768"], syntheticPolicy, "kem", hostile).ok,
+        call: (fn, hostile) => fn(["X25519-ML-KEM-768"], policy, "kem", hostile).ok,
         control: (fn) =>
-          fn(["X25519-ML-KEM-768"], syntheticPolicy, "kem", nowIso).ok === true
-          && fn(["X25519-ML-KEM-768"], syntheticPolicy, "kem", "2027-01-01T00:00:00.000Z").ok === false,
+          fn(["X25519-ML-KEM-768"], policy, "kem", nowIso).ok === true
+          && fn(["X25519-ML-KEM-768"], policy, "kem", "2027-01-01T00:00:00.000Z").ok === false,
       },
     ];
   })(),
@@ -1901,6 +1970,10 @@ const REQUIRED_GUARDS = [
   "matchEndpointToRole(role, hostile endpoint, now)",
   "attestedHarnessCapabilities(hostile attestation, now)",
   "attestedHarnessCapabilities(attestation, hostile now)",
+  "acceptCryptoPolicy(hostile signed policy, options).ok",
+  "acceptCryptoPolicy(signed policy, hostile options).ok",
+  "acceptCryptoPolicy(signed policy, hostile lastAccepted).ok",
+  "acceptCryptoPolicy(signed policy, hostile verifier answer).ok",
   "canReadEnvelope(hostile envelope, policy, nowIso)",
   "canReadEnvelope(envelope, hostile policy, nowIso)",
   "canReadEnvelope(envelope, policy, hostile nowIso)",
@@ -1936,6 +2009,8 @@ const NOT_AUTHORITY_GUARDS = {
   "@getsimpledirect/vinci-contracts.isNonBlankText": "pure string predicate",
   "@getsimpledirect/vinci-contracts.isSessionRole": "enum membership",
   "@getsimpledirect/vinci-contracts.isCryptoPurpose": "enum membership",
+  "@getsimpledirect/vinci-contracts.cryptoPolicySigningPayload": "canonical byte encoder; acceptCryptoPolicy, which is probed, makes the decision",
+  "@getsimpledirect/vinci-contracts.cryptoPolicyRecord": "encoder over an already-accepted policy; the record it returns only ever narrows what is accepted next",
   "@getsimpledirect/vinci-contracts.isAlgorithmStatus": "enum membership",
   "@getsimpledirect/vinci-contracts.isSecurityTier": "enum membership",
   "@getsimpledirect/vinci-contracts.isEnvelopeEncodingFormat": "enum membership",
