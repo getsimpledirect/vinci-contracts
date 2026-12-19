@@ -8,6 +8,7 @@ import {
   CRYPTO_POLICY_SCHEMA_META,
   CRYPTO_PURPOSES,
   DEFAULT_SYNTHETIC_CRYPTO_POLICY,
+  FIRST_POLICY_USE,
   RECOVERABLE_PURPOSES,
   SECURITY_TIERS,
   acceptCryptoPolicy,
@@ -77,7 +78,7 @@ function acceptOptions(overrides: Partial<AcceptCryptoPolicyOptions> = {}): Acce
   return {
     nowIso: NOW_ISO,
     trustedIssuers: [{ keyId: ISSUER_KEY_ID, algorithmId: ISSUER_ALGORITHM }],
-    lastAccepted: null,
+    lastAccepted: FIRST_POLICY_USE,
     verifySignature: ({ payload, signature }) =>
       verify(null, payload, ISSUER.publicKey, Buffer.from(signature, "base64url")),
     ...overrides,
@@ -571,6 +572,7 @@ describe("accepting a signed policy", () => {
   it("does not mistake a lost or damaged record for a first use", () => {
     const record = cryptoPolicyRecord(BASELINE);
     for (const lastAccepted of [
+      null, // what an empty store or a missing row returns
       undefined,
       false,
       "",

@@ -192,6 +192,9 @@ export interface AcceptedPolicyRecord {
   readonly canonicalPolicy: string;
 }
 
+/** Says on purpose that no policy was ever accepted on this host. */
+export const FIRST_POLICY_USE = "first-use";
+
 export interface PolicySignatureCheck {
   readonly payload: Uint8Array;
   readonly signature: string;
@@ -203,11 +206,12 @@ export interface AcceptCryptoPolicyOptions {
   readonly nowIso: string;
   readonly trustedIssuers: readonly TrustedPolicyIssuer[];
   /**
-   * The record of the last accepted policy. `null` means this host has never
-   * accepted one, and must be written out: a lost record must not look like a
+   * The record of the last accepted policy, or the word `"first-use"` when this
+   * host has never accepted one. `null` and `undefined` are refused, because
+   * that is what a lost record reads as, and a lost record must not look like a
    * first use.
    */
-  readonly lastAccepted: AcceptedPolicyRecord | null;
+  readonly lastAccepted: AcceptedPolicyRecord | typeof FIRST_POLICY_USE;
   /**
    * Performs the actual signature check with a maintained library. Must return
    * exactly `true` synchronously; anything else, a Promise included, refuses.
@@ -942,12 +946,10 @@ export function acceptCryptoPolicy(
       issue("/options/verifySignature", "missing_signature_verifier", "verifySignature must be a function"),
     ]);
   }
-  const suppliedLastAccepted = ownData(options, "lastAccepted");
   const optionData = toPlainRecord({
     nowIso: ownData(options, "nowIso") ?? null,
     trustedIssuers: ownData(options, "trustedIssuers") ?? null,
-    // Absent is not null: see AcceptCryptoPolicyOptions.lastAccepted.
-    lastAccepted: suppliedLastAccepted === undefined ? false : suppliedLastAccepted,
+    lastAccepted: ownData(options, "lastAccepted") ?? null,
   });
   if (!optionData.ok) {
     return fail(optionData.issues.map((item) => issue(`/options${item.path}`, item.code, item.message)));
@@ -984,7 +986,7 @@ export function acceptCryptoPolicy(
   }
 
   let last: AcceptedPolicyRecord | undefined;
-  if (lastAccepted !== null) {
+  if (lastAccepted !== FIRST_POLICY_USE) {
     if (
       !isPlainRecordValue(lastAccepted)
       || !isIdentifier(lastAccepted.policyId)
@@ -996,7 +998,7 @@ export function acceptCryptoPolicy(
         issue(
           "/options/lastAccepted",
           "invalid_last_accepted",
-          "lastAccepted must be the stored record of the last accepted policy, or null for a first use",
+          "lastAccepted must be the stored record of the last accepted policy, or FIRST_POLICY_USE",
         ),
       );
     } else {

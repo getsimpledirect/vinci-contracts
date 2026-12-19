@@ -1695,7 +1695,7 @@ const AUTHORITY_GUARDS = [
     const acceptOptions = {
       nowIso,
       trustedIssuers: [{ keyId: "synthetic-issuer-key-1", algorithmId: "ML-DSA-87" }],
-      lastAccepted: null,
+      lastAccepted: "first-use",
       verifySignature: () => true,
     };
     const accept = (changes = {}) => {
