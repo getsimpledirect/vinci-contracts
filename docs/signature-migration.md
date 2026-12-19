@@ -40,11 +40,13 @@ A forged signature needs a working quantum computer at the time of the forgery. 
 
 ## 3. Rules
 
+Attribution records follow these rules with one difference: the second signature is in a separate companion record (step B5).
+
 - **Two signatures, both required.** During the transition a record carries an Ed25519 and an ML-DSA signature over the same bytes, as two separate standard signatures. Once the migration is complete, a reader requires both. We do not combine them into a construction of our own.
 - **The transition itself gives no protection.** Until a reader requires both signatures, it still accepts a record that names only Ed25519, so someone who can forge Ed25519 can still deceive it. Only the last step of each track closes that gap, which is why the tracks must finish before Ed25519 is in doubt.
 - **The reader decides what is required**, from its accepted policy or, for the installer, from a rule built into that release. A record never says which signatures are enough. Otherwise removing the second signature would be a downgrade.
 - **Each key is pinned to one algorithm and one role.** This is the rule `acceptCryptoPolicy` already applies to policy issuers.
-- **Both signatures name both algorithms** inside the signed bytes, so neither can be dropped or swapped unnoticed.
+- **Both signatures name both algorithms** inside the signed bytes, so neither can be dropped or swapped unnoticed. An attribution record cannot name its companion, so a reader that needs the stronger proof must require the companion and treat a missing one as a failure.
 - **Policy root.** The key that signs policies is separate from the issuer key, kept offline, and built into each consumer. Proposed: ML-DSA-87. Replacing it needs a statement signed by the old root, shipped in a release; after a compromise it needs a new release through another channel.
 - **Libraries.** Native `node:crypto` on Node 24 is preferred. A JavaScript implementation is acceptable only after a security review of the exact version.
 
