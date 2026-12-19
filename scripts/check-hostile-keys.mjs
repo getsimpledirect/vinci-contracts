@@ -1296,7 +1296,8 @@ const AUTHORITY_GUARDS = [
             ["revoked proxy", refused(revokedProxy())],
             ["valid request with an own toJSON function", refused({ ...valid, toJSON: () => valid })],
             ["valid request with an own inert toJSON", refused({ ...valid, toJSON: "inert" })],
-            ["shared data under an extra key", () => withinWalkBound(refused({ ...valid, extra: sharedDag(60).root }))],
+            // Within the depth cap, so only the walk's shared-data memo keeps the work small.
+            ["shared data under an extra key", () => withinWalkBound(refused({ ...valid, extra: sharedDag(OVERSIZED_DAG_LEVELS).root }))],
           ];
         },
         call: (fn, hostile) => controlGuardAccepts(fn, hostile),
@@ -1318,7 +1319,8 @@ const AUTHORITY_GUARDS = [
             ["toJSON presenting the sealed body", refused({ ...altered, toJSON: () => body })],
             ["getter presenting the sealed recordedAt", refused(withGetter(sealed, "recordedAt"))],
             ["revoked proxy", refused(revokedProxy())],
-            ["shared data under an extra key", () => withinWalkBound(refused({ ...sealed, extra: sharedDag(60).root }))],
+            // Within the depth cap, so only the walk's shared-data memo keeps the work small.
+            ["shared data under an extra key", () => withinWalkBound(refused({ ...sealed, extra: sharedDag(OVERSIZED_DAG_LEVELS).root }))],
           ];
         },
         call: (fn, hostile) => controlGuardAccepts(fn, hostile),
