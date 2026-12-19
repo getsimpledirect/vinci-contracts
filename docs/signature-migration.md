@@ -50,13 +50,13 @@ A forged signature needs a working quantum computer at the time of the forgery. 
 
 ## 4. Steps
 
-Two tracks. They do not wait for each other, and track A goes first if only one can be staffed. Within a track each step is released and confirmed before the next begins, and readers always go before writers.
+Two tracks. They do not wait for each other, and track A goes first if only one can be staffed. Within a track each step is released and confirmed before the next begins, and readers always go before writers. Attribution records (B5) are the exception: other people read them, and we cannot update their readers first.
 
 **Track A: CLI releases**
 
 1. Ship a release whose installer and updater contain the second public key. They accept a manifest with one signature, or with two valid ones.
 2. Sign manifests twice. The existing `signature` field keeps its meaning, so old installers continue to work.
-3. In a later release, require both.
+3. In a later release, require both. This relies on the updater refusing a manifest whose sequence is lower than the last one it installed. Otherwise an older release that accepts Ed25519 alone could be put back. A fresh install has no such history: it trusts the HTTPS channel that delivers `install.sh`.
 
 **Track B: Platform, Relay, devices and attribution records**
 
@@ -64,9 +64,12 @@ Two tracks. They do not wait for each other, and track A goes first if only one 
 2. **Platform:** serve a current and a next issuer key, with an overlap longer than the directory refresh (1 hour) plus the longest token (10 minutes). This is useful for ordinary key changes too.
 3. **Relay:** read both schema versions, and check the key directory against a root it already holds. Then Platform signs tokens and snapshots twice. Then Relay requires both.
 4. **Devices:** register a second device key, then sign commands twice, then require both.
-5. **Attribution records:** sign new records twice. For existing ones, publish a list of their digests signed with the new algorithm while Ed25519 is still sound. A record on that list keeps its value after Ed25519 falls; a record that is not on it does not. Signing the old records again after that point would prove nothing.
+5. **Attribution records:** the record itself does not change, so every existing reader still works.
+   - **New records:** Platform also publishes a separate companion record. It holds the digest of the complete signed record and is signed with the new algorithm. A reader that does not know about companions sees only the Ed25519 signature and gets no added protection.
+   - **Existing records:** while Ed25519 is still sound, check each Ed25519 signature, then publish a list of the digests of the records that passed. The list states that this check was made and is signed with the new algorithm.
+   - **What this proves:** the signature on a companion or a list shows only that the holder of the new key vouched for those digests. It does not show when, and that holder could add a record later. An Ed25519-only record therefore keeps its value after Ed25519 falls only if its signature was checked before it was listed, and if something other than the list's own signature shows that the list existed before then, such as a public publication or an independent timestamp. An Ed25519-only record without both should not be relied on after that point.
 
-Until readers require both signatures, rollback is to stop writing the new form while keeping its reader. After that, readers must first go back to accepting one signature, so that last step is taken only when the second signature has proved reliable.
+Until readers require both signatures, rollback is to stop writing the new form while keeping its reader. After that, readers must first go back to accepting one signature, which lets an Ed25519 forger in again. So that last step is taken only when the second signature has proved reliable, and going back on it is a security decision, not a routine rollback.
 
 ## 5. Compatibility to prove with synthetic keys
 
