@@ -216,25 +216,36 @@ describe("control guards under patched realm intrinsics (#62)", () => {
       .toEqual({ ok: false, code: "CONTROL_REVIEWER_UNAUTHORIZED", statusCode: 403 });
   });
 
-  it("vector 2: ignores patched Array.prototype.some/every and refuses per-receiver patches", () => {
+  it("vector 2: ignores patched Array.prototype methods and refuses per-receiver patches", () => {
     const { input, reviewer } = fixture();
     const assessment = buildAssessment(input);
     const receipt = buildReceipt();
+    const stockEval = evaluateControls(input);
     const outsider: ControlActor = { kind: "user", id: "outsider" };
 
     for (const forced of [true, false]) {
       const results = withPatchedProperty(Array.prototype, "some", { value: () => forced, configurable: true, writable: true }, () =>
-        withPatchedProperty(Array.prototype, "every", { value: () => forced, configurable: true, writable: true }, () => ({
-          writer: outcomeOf(() => assertControlWriter(input.policy, input.organizationId, reviewer)),
-          outsider: outcomeOf(() => assertControlWriter(input.policy, input.organizationId, outsider)),
-          evaluation: evaluateControls(input),
-          integrity: outcomeOf(() => assertControlAssessmentIntegrity(assessment)),
-          receipt: outcomeOf(() => assertControlReassessmentReceipt(receipt)),
-        })),
+        withPatchedProperty(Array.prototype, "every", { value: () => forced, configurable: true, writable: true }, () =>
+          withPatchedProperty(Array.prototype, "includes", { value: () => forced, configurable: true, writable: true }, () =>
+            withPatchedProperty(Array.prototype, "find", { value: () => undefined, configurable: true, writable: true }, () =>
+              withPatchedProperty(Array.prototype, "filter", { value: () => [], configurable: true, writable: true }, () =>
+                withPatchedProperty(Array.prototype, "map", { value: () => [], configurable: true, writable: true }, () =>
+                  withPatchedProperty(Array.prototype, "sort", { value: function (this: unknown[]) { return this; }, configurable: true, writable: true }, () => ({
+                    writer: outcomeOf(() => assertControlWriter(input.policy, input.organizationId, reviewer)),
+                    outsider: outcomeOf(() => assertControlWriter(input.policy, input.organizationId, outsider)),
+                    evaluation: evaluateControls(input),
+                    integrity: outcomeOf(() => assertControlAssessmentIntegrity(assessment)),
+                    receipt: outcomeOf(() => assertControlReassessmentReceipt(receipt)),
+                  })),
+                ),
+              ),
+            ),
+          ),
+        ),
       );
       expect(results.writer).toEqual({ ok: true, value: undefined });
       expect(results.outsider).toEqual({ ok: false, code: "CONTROL_REVIEWER_UNAUTHORIZED", statusCode: 403 });
-      expect(results.evaluation.results).toHaveLength(5);
+      expect(results.evaluation).toEqual(stockEval);
       expect(results.integrity).toEqual({ ok: true, value: undefined });
       expect(results.receipt).toEqual({ ok: true, value: undefined });
     }
@@ -252,20 +263,23 @@ describe("control guards under patched realm intrinsics (#62)", () => {
     const { input, reviewer } = fixture();
     const assessment = buildAssessment(input);
     const receipt = buildReceipt();
-    const { recordedAt: _dropped, ...withoutRecordedAt } = receipt;
-    const missingRecordedAt = { ...withoutRecordedAt, digest: controlDigest(withoutRecordedAt) } as ControlReassessmentReceipt;
+    const { recordedAt: _dropped, digest: _digest, ...withoutRecordedAt } = receipt;
+    // Keep exact RECEIPT_KEYS count using an unrelated own key so only Object.hasOwn blocks inherited recordedAt.
+    const substitutedBody = { ...withoutRecordedAt, extraKey: "substitute" };
+    const missingRecordedAt = { ...substitutedBody, digest: controlDigest(substitutedBody) } as unknown as ControlReassessmentReceipt;
 
     const recordedAtResults = withPatchedProperty(
       Object.prototype,
       "recordedAt",
       { value: "2026-12-03T12:00:00.000Z", configurable: true, writable: true },
-      () => ({
-        writer: outcomeOf(() => assertControlWriter(input.policy, input.organizationId, reviewer)),
-        evaluation: evaluateControls(input),
-        integrity: outcomeOf(() => assertControlAssessmentIntegrity(assessment)),
-        receipt: outcomeOf(() => assertControlReassessmentReceipt(receipt)),
-        missing: outcomeOf(() => assertControlReassessmentReceipt(missingRecordedAt)),
-      }),
+      () =>
+        withPatchedProperty(Array.prototype, "every", { value: () => true, configurable: true, writable: true }, () => ({
+          writer: outcomeOf(() => assertControlWriter(input.policy, input.organizationId, reviewer)),
+          evaluation: evaluateControls(input),
+          integrity: outcomeOf(() => assertControlAssessmentIntegrity(assessment)),
+          receipt: outcomeOf(() => assertControlReassessmentReceipt(receipt)),
+          missing: outcomeOf(() => assertControlReassessmentReceipt(missingRecordedAt)),
+        })),
     );
     expect(recordedAtResults.writer).toEqual({ ok: true, value: undefined });
     expect(recordedAtResults.evaluation.results).toHaveLength(5);
@@ -346,5 +360,21 @@ describe("control guards under patched realm intrinsics (#62)", () => {
     );
     expect(measured).toBe(5);
     expect(calls).toBe(3);
+  });
+
+  it("sorts 10,000 reverse-ordered keys canonically without quadratic work", () => {
+    const record: Record<string, number> = {};
+    for (let i = 9999; i >= 0; i -= 1) {
+      record[`k${String(i).padStart(4, "0")}`] = i;
+    }
+    const start = performance.now();
+    const digest = controlDigest(record);
+    const elapsedMs = performance.now() - start;
+    const expected: Record<string, number> = {};
+    for (let i = 0; i < 10000; i += 1) {
+      expected[`k${String(i).padStart(4, "0")}`] = i;
+    }
+    expect(digest).toBe(controlDigest(expected));
+    expect(elapsedMs).toBeLessThan(1000);
   });
 });

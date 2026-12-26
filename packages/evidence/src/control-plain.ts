@@ -87,39 +87,69 @@ export function arraySome<T>(items: readonly T[], predicate: (item: T, index: nu
   return false;
 }
 
-/** Internal helper: sorts a null-prototype indexed string table in UTF-16 code-unit order. */
-export function sortStrings(items: readonly string[]): string[] {
-  const scratch = objectCreate(null) as Record<number, string>;
-  const length = items.length;
-  for (let i = 0; i < length; i += 1) scratch[i] = items[i] as string;
-  for (let i = 1; i < length; i += 1) {
-    const current = scratch[i] as string;
-    let j = i - 1;
-    while (j >= 0 && (scratch[j] as string) > current) {
-      scratch[j + 1] = scratch[j] as string;
-      j -= 1;
+/** Internal helper: stable O(n log n) merge sort on a null-prototype indexed table. */
+function mergeSortTable<T>(
+  table: Record<number, T>,
+  length: number,
+  lessOrEqual: (left: T, right: T) => boolean,
+): T[] {
+  const scratch = objectCreate(null) as Record<number, T>;
+  let src = table;
+  let dst = scratch;
+  for (let width = 1; width < length; width *= 2) {
+    for (let start = 0; start < length; start += width * 2) {
+      const mid = start + width < length ? start + width : length;
+      const end = start + width * 2 < length ? start + width * 2 : length;
+      let left = start;
+      let right = mid;
+      let outIndex = start;
+      while (left < mid && right < end) {
+        const leftItem = src[left] as T;
+        const rightItem = src[right] as T;
+        if (lessOrEqual(leftItem, rightItem)) {
+          dst[outIndex] = leftItem;
+          left += 1;
+        } else {
+          dst[outIndex] = rightItem;
+          right += 1;
+        }
+        outIndex += 1;
+      }
+      while (left < mid) {
+        dst[outIndex] = src[left] as T;
+        left += 1;
+        outIndex += 1;
+      }
+      while (right < end) {
+        dst[outIndex] = src[right] as T;
+        right += 1;
+        outIndex += 1;
+      }
     }
-    scratch[j + 1] = current;
+    const swap = src;
+    src = dst;
+    dst = swap;
   }
-  const out: string[] = [];
-  for (let i = 0; i < length; i += 1) defineArrayItem(out, i, scratch[i]);
+  const out: T[] = [];
+  for (let i = 0; i < length; i += 1) defineArrayItem(out, i, src[i]);
   return out;
 }
 
-/** Internal helper: sorts a null-prototype indexed table of records by `id` via localeCompare. */
+/** Internal helper: sorts a null-prototype indexed string table in UTF-16 code-unit order (O(n log n)). */
+export function sortStrings(items: readonly string[]): string[] {
+  const table = objectCreate(null) as Record<number, string>;
+  const length = items.length;
+  for (let i = 0; i < length; i += 1) table[i] = items[i] as string;
+  return mergeSortTable(table, length, (left, right) => left <= right);
+}
+
+/** Internal helper: stably sorts a null-prototype indexed table of records by `id` via localeCompare (O(n log n)). */
 export function sortById<T extends { id: string }>(table: Record<number, T>, length: number): T[] {
-  for (let i = 1; i < length; i += 1) {
-    const current = table[i] as T;
-    let j = i - 1;
-    while (j >= 0 && reflectApply(stringLocaleCompare, (table[j] as T).id, [current.id]) > 0) {
-      table[j + 1] = table[j] as T;
-      j -= 1;
-    }
-    table[j + 1] = current;
-  }
-  const out: T[] = [];
-  for (let i = 0; i < length; i += 1) defineArrayItem(out, i, table[i]);
-  return out;
+  return mergeSortTable(
+    table,
+    length,
+    (left, right) => (reflectApply(stringLocaleCompare, left.id, [right.id]) as number) <= 0,
+  );
 }
 
 /** Internal helper: reads an entry from a Map via captured Map.prototype.get. */
