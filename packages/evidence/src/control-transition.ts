@@ -1,6 +1,6 @@
 import { isCanonicalTimestamp, isDigest, isNonBlankText } from "@getsimpledirect/vinci-contracts";
 import { controlDigest, ControlAssessmentError, type ControlActor } from "./control-assessment.ts";
-import { isPlainDataTree, ownField as own } from "./control-plain.ts";
+import { arrayEvery, isPlainDataTree, ownField as own } from "./control-plain.ts";
 import { canonicalBudget } from "./control-canonical-size.ts";
 
 export interface ControlTransitionApplyRequest {
@@ -72,7 +72,7 @@ export function assertControlReassessmentReceipt(record: ControlReassessmentRece
   }
   const r: Record<string, unknown> = record;
   const keys = Object.keys(r);
-  if (keys.length !== RECEIPT_KEYS.length || !RECEIPT_KEYS.every((k) => Object.hasOwn(r, k))) {
+  if (keys.length !== RECEIPT_KEYS.length || !arrayEvery(RECEIPT_KEYS, (k) => Object.hasOwn(r, k))) {
     throw new ControlAssessmentError("TRANSITION_RECEIPT_INTEGRITY", "Invalid native reassessment receipt");
   }
   // Every receipt key is an own data property (checked just above); the approver's
