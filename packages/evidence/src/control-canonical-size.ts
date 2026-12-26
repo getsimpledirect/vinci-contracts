@@ -3,6 +3,11 @@
  * guard call may hash in total, across every digest it computes.
  */
 export const MAX_CANONICAL_BYTES = 8 * 1024 * 1024;
+const objectPrototype = Object.prototype;
+const arrayPrototype = Array.prototype;
+const reflectApply = Reflect.apply;
+const mapGet = Map.prototype.get;
+const mapSet = Map.prototype.set;
 
 /**
  * The UTF-8 byte length of JSON.stringify(text), counted without building that text:
@@ -63,7 +68,7 @@ export function canonicalByteLength(value: unknown, limit = MAX_CANONICAL_BYTES,
   if (typeof value === "string") return Math.min(escapedStringBytes(value, limit), limit + 1);
   // A bigint throws here exactly as it does in controlCanonical. Other primitives are short.
   if (value === null || typeof value !== "object") return JSON.stringify(value).length;
-  const known = sizes.get(value);
+  const known = reflectApply(mapGet, sizes, [value]) as number | undefined;
   if (known !== undefined) return known;
   let total = 2;
   if (Array.isArray(value)) {
@@ -84,7 +89,7 @@ export function canonicalByteLength(value: unknown, limit = MAX_CANONICAL_BYTES,
     }
   }
   const length = Math.min(total, limit + 1);
-  sizes.set(value, length);
+  reflectApply(mapSet, sizes, [value, length]);
   return length;
 }
 
@@ -105,7 +110,7 @@ export function canonicalBudget(limit = MAX_CANONICAL_BYTES): (value: unknown) =
   const sizes = new Map<object, number>();
   let spent = 0;
   return (value) => {
-    if (Object.hasOwn(Object.prototype, "toJSON") || Object.hasOwn(Array.prototype, "toJSON"))
+    if (Object.hasOwn(objectPrototype, "toJSON") || Object.hasOwn(arrayPrototype, "toJSON"))
       return "Control data size cannot be established while a prototype defines toJSON";
     // Measured against what is left of the limit, so a string that cannot fit in it is
     // answered from its length. A cached length is exact or already over what is left.

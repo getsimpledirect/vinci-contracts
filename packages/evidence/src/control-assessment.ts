@@ -1,7 +1,23 @@
 import { createHash } from "node:crypto";
 import { isCanonicalTimestamp, isDigest, isNonBlankText, isStrictlyAfter } from "@getsimpledirect/vinci-contracts";
-import { isPlainDataTree, ownField as own } from "./control-plain.ts";
+import {
+  arrayEvery,
+  arrayHas,
+  arraySome,
+  defineArrayItem,
+  hasDuplicateStrings,
+  isPlainDataTree,
+  mapLookup,
+  mapStore,
+  ownField as own,
+  sortById,
+  sortStrings,
+} from "./control-plain.ts";
 import { canonicalBudget } from "./control-canonical-size.ts";
+
+const objectCreate = Object.create;
+const reflectApply = Reflect.apply;
+const stringTrim = String.prototype.trim;
 
 // Additive native governance domain. Legacy evidence/verdict vocabularies are unchanged.
 export const CONTROL_DISPOSITIONS = ["met", "partially_met", "not_met", "not_applicable", "unable_to_determine"] as const;
@@ -53,8 +69,19 @@ export class ControlAssessmentError extends Error {
   constructor(readonly code: string, message: string, readonly statusCode = 400) { super(message); this.name = "ControlAssessmentError"; }
 }
 export function controlCanonical(value: unknown): string {
-  return JSON.stringify(value, (_k, v) => v && typeof v === "object" && !Array.isArray(v)
-    ? Object.fromEntries(Object.keys(v).sort().map(k => [k, v[k]])) : v);
+  return JSON.stringify(value, (_k, v) => {
+    if (v && typeof v === "object" && !Array.isArray(v)) {
+      const record = v as Record<string, unknown>;
+      const sorted = sortStrings(Object.keys(record));
+      const out = objectCreate(null) as Record<string, unknown>;
+      for (let i = 0; i < sorted.length; i += 1) {
+        const k = sorted[i] as string;
+        out[k] = record[k];
+      }
+      return out;
+    }
+    return v;
+  });
 }
 export function controlDigest(value: unknown): string { return createHash("sha256").update(controlCanonical(value)).digest("hex"); }
 export function controlBindingDigest(control: ControlInput): string {
@@ -99,16 +126,23 @@ function boundedDigest(): (value: unknown) => string {
 // copying is linear in distinct objects and keys.
 function frozenCopy<T>(value: T, copies: Map<object, unknown>): T {
   if (value === null || typeof value !== "object") return value;
-  const known = copies.get(value);
+  const known = mapLookup(copies, value);
   if (known !== undefined) return known as T;
   let copy: unknown;
-  if (Array.isArray(value)) copy = Object.freeze(value.map((item: unknown) => frozenCopy(item, copies)));
-  else {
-    const record: Record<string, unknown> = Object.create(null) as Record<string, unknown>;
-    for (const key of Object.keys(value)) record[key] = frozenCopy((value as Record<string, unknown>)[key], copies);
+  if (Array.isArray(value)) {
+    const out: unknown[] = [];
+    for (let i = 0; i < value.length; i += 1) defineArrayItem(out, i, frozenCopy(value[i], copies));
+    copy = Object.freeze(out);
+  } else {
+    const record = objectCreate(null) as Record<string, unknown>;
+    const keys = Object.keys(value);
+    for (let i = 0; i < keys.length; i += 1) {
+      const key = keys[i] as string;
+      record[key] = frozenCopy((value as Record<string, unknown>)[key], copies);
+    }
     copy = Object.freeze(record);
   }
-  copies.set(value, copy);
+  mapStore(copies, value, copy);
   return copy as T;
 }
 function resolveExpiryMillis(value: unknown): number {
@@ -133,7 +167,7 @@ function decideWriter(policy: unknown, organizationId: unknown, actor: unknown):
     fail("CONTROL_REVIEWER_UNAUTHORIZED", "No effective control reviewer grant for this principal", 403);
   const kind = own(actor, "kind"), id = own(actor, "id"), reviewers = own(policy, "reviewers");
   if (!isNonBlankText(organizationId) || own(policy, "organizationId") !== organizationId || !Array.isArray(reviewers)
-    || !reviewers.some((entry: unknown) => isActor(entry) && own(entry, "kind") === kind && own(entry, "id") === id))
+    || !arraySome(reviewers, (entry: unknown) => isActor(entry) && own(entry, "kind") === kind && own(entry, "id") === id))
     fail("CONTROL_REVIEWER_UNAUTHORIZED", "No effective control reviewer grant for this principal", 403);
 }
 
@@ -163,7 +197,7 @@ export function evaluateControls(input: {
   if (!isNonBlankText(own(rootPolicy, "id")) || !Number.isInteger(policyVersion) || (policyVersion as number) < 1
     || !isPlainObject(rootRequest) || !Array.isArray(rootControls) || !rootControls.length
     || !Array.isArray(rootRulesets) || !Array.isArray(rootReviewers)
-    || !Array.isArray(rootCriterionIds) || !rootCriterionIds.every(isNonBlankText)
+    || !Array.isArray(rootCriterionIds) || !arrayEvery(rootCriterionIds, isNonBlankText)
     || !Array.isArray(rootEvidence) || !Array.isArray(rootApprovals))
     fail("CONTROL_INVALID_INPUT", "Invalid control assessment input");
   const policy = rootPolicy as unknown as ControlAuthorityPolicy;
@@ -171,84 +205,128 @@ export function evaluateControls(input: {
   const criterionIds = rootCriterionIds as string[];
   const evidence = rootEvidence as unknown as ControlEvidence[];
   const approvals = rootApprovals as unknown as ControlApproval[];
-  for (const r of rootRulesets as unknown[]) {
+  for (let i = 0; i < rootRulesets.length; i += 1) {
+    const r: unknown = rootRulesets[i];
     const version = own(r, "version"), appliesTo = own(r, "appliesTo"), requiredChecks = own(r, "requiredChecks");
     if (!isPlainObject(r) || !isNonBlankText(own(r, "id")) || !Number.isInteger(version) || (version as number) < 1
-      || !Array.isArray(appliesTo) || !appliesTo.every(isNonBlankText)
-      || !Array.isArray(requiredChecks) || !requiredChecks.every(isNonBlankText))
+      || !Array.isArray(appliesTo) || !arrayEvery(appliesTo, isNonBlankText)
+      || !Array.isArray(requiredChecks) || !arrayEvery(requiredChecks, isNonBlankText))
       fail("CONTROL_INVALID_INPUT", "Invalid control ruleset entry");
   }
-  for (const c of rootControls as unknown[]) {
+  for (let i = 0; i < rootControls.length; i += 1) {
+    const c: unknown = rootControls[i];
     const ruleset = own(c, "ruleset"), scope = own(c, "scope"), checkEvidence = own(c, "checkEvidence");
     const rulesetVersion = own(ruleset, "version"), evidenceIds = own(scope, "evidenceIds");
     const applicabilityReason = own(c, "applicabilityReason"), reviewerApprovalId = own(c, "reviewerApprovalId");
+    const checkEvidenceValid = isPlainObject(checkEvidence) && arrayEvery(Object.keys(checkEvidence), (k) => {
+      const v = own(checkEvidence, k);
+      return v === null || isNonBlankText(v);
+    });
     if (!isPlainObject(c) || !isNonBlankText(own(c, "criterionId"))
       || !isPlainObject(ruleset) || !isNonBlankText(own(ruleset, "id"))
       || !Number.isInteger(rulesetVersion) || (rulesetVersion as number) < 1 || !isNonBlankText(own(ruleset, "digest"))
       || !isPlainObject(scope) || !isNonBlankText(own(scope, "systemId"))
       || !isNonBlankText(own(scope, "snapshotDigest")) || !isNonBlankText(own(scope, "workflowKind"))
-      || !Array.isArray(evidenceIds) || !evidenceIds.every(isNonBlankText)
-      || new Set(evidenceIds).size !== evidenceIds.length
-      || !isPlainObject(checkEvidence)
-      || !Object.values(checkEvidence).every(v => v === null || isNonBlankText(v))
+      || !Array.isArray(evidenceIds) || !arrayEvery(evidenceIds, isNonBlankText)
+      || hasDuplicateStrings(evidenceIds as string[])
+      || !checkEvidenceValid
       || (applicabilityReason !== undefined && !isNonEmptyString(applicabilityReason))
       || (reviewerApprovalId !== undefined && !isNonBlankText(reviewerApprovalId)))
       fail("CONTROL_INVALID_INPUT", "Invalid control input entry");
   }
-  for (const item of rootEvidence as unknown[]) {
+  for (let i = 0; i < rootEvidence.length; i += 1) {
+    const item: unknown = rootEvidence[i];
     const criterionIdsOfItem = own(item, "criterionIds"), supersedes = own(item, "supersedesEvidenceId");
     if (!isPlainObject(item) || !isNonBlankText(own(item, "id"))
-      || !Array.isArray(criterionIdsOfItem) || !criterionIdsOfItem.every(isNonBlankText)
+      || !Array.isArray(criterionIdsOfItem) || !arrayEvery(criterionIdsOfItem, isNonBlankText)
       || typeof own(item, "outcome") !== "string" || typeof own(item, "reliability") !== "string"
       || !isPlainObject(own(item, "observation"))
       || (supersedes !== undefined && !isNonBlankText(supersedes)))
       fail("CONTROL_INVALID_INPUT", "Invalid control evidence entry");
   }
-  for (const approval of rootApprovals as unknown[]) {
+  for (let i = 0; i < rootApprovals.length; i += 1) {
+    const approval: unknown = rootApprovals[i];
     if (!isPlainObject(approval) || !isNonBlankText(own(approval, "id")))
       fail("CONTROL_INVALID_INPUT", "Invalid control approval entry");
   }
-  const ids = request.controls.map(c => c.criterionId);
-  if (new Set(ids).size !== ids.length) fail("CONTROL_DUPLICATE_CRITERION", "Duplicate control criterion");
-  const evidenceById = new Map(evidence.map(item => [item.id, item] as const));
-  if (evidenceById.size !== evidence.length) fail("CONTROL_DUPLICATE_EVIDENCE_ID", "Duplicate native evidence identifier");
-  const approvalsById = new Map(approvals.map(approval => [approval.id, approval] as const));
-  if (approvalsById.size !== approvals.length) fail("CONTROL_DUPLICATE_APPROVAL_ID", "Duplicate native approval identifier");
-  const usedEvidence = new Map<string, ControlEvidence>(), usedApprovals = new Map<string, ControlApproval>();
+  const ids: string[] = [];
+  for (let i = 0; i < request.controls.length; i += 1) defineArrayItem(ids, i, (request.controls[i] as ControlInput).criterionId);
+  if (hasDuplicateStrings(ids)) fail("CONTROL_DUPLICATE_CRITERION", "Duplicate control criterion");
+  const evidenceById = new Map<string, ControlEvidence>();
+  for (let i = 0; i < evidence.length; i += 1) {
+    const item = evidence[i] as ControlEvidence;
+    if (mapLookup(evidenceById, item.id) !== undefined) fail("CONTROL_DUPLICATE_EVIDENCE_ID", "Duplicate native evidence identifier");
+    mapStore(evidenceById, item.id, item);
+  }
+  const approvalsById = new Map<string, ControlApproval>();
+  for (let i = 0; i < approvals.length; i += 1) {
+    const approval = approvals[i] as ControlApproval;
+    if (mapLookup(approvalsById, approval.id) !== undefined) fail("CONTROL_DUPLICATE_APPROVAL_ID", "Duplicate native approval identifier");
+    mapStore(approvalsById, approval.id, approval);
+  }
+  const usedEvidence = new Map<string, ControlEvidence>();
+  const usedEvidenceList = objectCreate(null) as Record<number, ControlEvidence>;
+  let usedEvidenceCount = 0;
+  const usedApprovals = new Map<string, ControlApproval>();
+  const usedApprovalsList = objectCreate(null) as Record<number, ControlApproval>;
+  let usedApprovalsCount = 0;
   const active = (id: string, criterionId: string): ControlEvidence | undefined => {
-    const e = evidenceById.get(id);
+    const e = mapLookup(evidenceById, id);
     if (!e) return undefined;
-    if (!e.criterionIds.includes(criterionId)) fail("CONTROL_EVIDENCE_BINDING", "Evidence criterion mismatch");
-    if (evidence.some(candidate => own(candidate, "supersedesEvidenceId") === id)) fail("CONTROL_EVIDENCE_SUPERSEDED", "Evidence is superseded");
-    usedEvidence.set(id, e); return e;
+    if (!arrayHas(e.criterionIds, criterionId)) fail("CONTROL_EVIDENCE_BINDING", "Evidence criterion mismatch");
+    if (arraySome(evidence, (candidate) => own(candidate, "supersedesEvidenceId") === id)) {
+      fail("CONTROL_EVIDENCE_SUPERSEDED", "Evidence is superseded");
+    }
+    if (mapLookup(usedEvidence, id) === undefined) {
+      mapStore(usedEvidence, id, e);
+      usedEvidenceList[usedEvidenceCount] = e;
+      usedEvidenceCount += 1;
+    }
+    return e;
   };
-  const results = request.controls.map<ControlResult>(c => {
-    if (!criterionIds.includes(c.criterionId)) fail("CONTROL_CRITERION_MISMATCH", "Criterion is not in the native contract");
+  const results: ControlResult[] = [];
+  for (let ci = 0; ci < request.controls.length; ci += 1) {
+    const c = request.controls[ci] as ControlInput;
+    if (!arrayHas(criterionIds, c.criterionId)) fail("CONTROL_CRITERION_MISMATCH", "Criterion is not in the native contract");
     if (c.scope.snapshotDigest !== snapshotDigest) fail("CONTROL_SNAPSHOT_MISMATCH", "Scope does not bind the native job snapshot");
-    const rule = policy.rulesets.find(r => r.id === c.ruleset.id && r.version === c.ruleset.version);
+    let rule: ControlRuleset | undefined;
+    for (let ri = 0; ri < policy.rulesets.length; ri += 1) {
+      const candidate = policy.rulesets[ri] as ControlRuleset;
+      if (candidate.id === c.ruleset.id && candidate.version === c.ruleset.version) {
+        rule = candidate;
+        break;
+      }
+    }
     if (!rule || hash(rule) !== c.ruleset.digest) fail("CONTROL_RULESET_MISMATCH", "Ruleset version/digest is not trusted");
-    if (!rule.requiredChecks.length || new Set(rule.requiredChecks).size !== rule.requiredChecks.length) fail("CONTROL_RULESET_INVALID", "Invalid required check configuration");
-    if (Object.keys(c.checkEvidence).some(k => !rule.requiredChecks.includes(k))) fail("CONTROL_UNSUPPORTED_CHECK", "Unknown check in control input");
-    const scopeEvidence = c.scope.evidenceIds.map(id => active(id, c.criterionId));
-    const scopeKnown = scopeEvidence.length > 0 && scopeEvidence.every(e => {
+    if (!rule.requiredChecks.length || hasDuplicateStrings(rule.requiredChecks)) {
+      fail("CONTROL_RULESET_INVALID", "Invalid required check configuration");
+    }
+    if (arraySome(Object.keys(c.checkEvidence), (k) => !arrayHas(rule.requiredChecks, k))) {
+      fail("CONTROL_UNSUPPORTED_CHECK", "Unknown check in control input");
+    }
+    const scopeEvidence: Array<ControlEvidence | undefined> = [];
+    for (let si = 0; si < c.scope.evidenceIds.length; si += 1) {
+      defineArrayItem(scopeEvidence, si, active(c.scope.evidenceIds[si] as string, c.criterionId));
+    }
+    const scopeKnown = scopeEvidence.length > 0 && arrayEvery(scopeEvidence, (e) => {
       const details = e ? own(e.observation, "details") : undefined;
       const d = isPlainObject(details) ? details : undefined;
-      return e?.outcome === "supports" && ["strong", "authoritative"].includes(e.reliability)
+      return e?.outcome === "supports" && (e.reliability === "strong" || e.reliability === "authoritative")
         && d !== undefined && own(d, "systemId") === c.scope.systemId && own(d, "snapshotDigest") === c.scope.snapshotDigest
         && own(d, "workflowKind") === c.scope.workflowKind;
     });
     const applicabilityReason = own(c, "applicabilityReason") as string | undefined;
     const reviewerApprovalId = own(c, "reviewerApprovalId") as string | undefined;
     const base = {criterionId: c.criterionId, ruleset: frozenCopy(c.ruleset, copies), scope: frozenCopy(c.scope, copies)};
+    let result: ControlResult;
     if (!scopeKnown) {
       if (reviewerApprovalId || applicabilityReason) fail("CONTROL_SCOPE_EVIDENCE_MISSING", "An exemption cannot be established from missing scope evidence");
-      return {...base, disposition: "unable_to_determine", reason: "Required scope evidence is absent or inconclusive", checks: [], measure: null,
+      result = {...base, disposition: "unable_to_determine", reason: "Required scope evidence is absent or inconclusive", checks: [], measure: null,
         missingEvidence: ["scope"], applicability: {kind: "unknown", reason: "Applicability cannot be determined"}};
-    }
-    if (!rule.appliesTo.includes(c.scope.workflowKind)) {
-      const reason = applicabilityReason?.trim();
+    } else if (!arrayHas(rule.appliesTo, c.scope.workflowKind)) {
+      const reason = applicabilityReason === undefined ? undefined : reflectApply(stringTrim, applicabilityReason, []) as string;
       if (!reason || !reviewerApprovalId) fail("CONTROL_REVIEW_REQUIRED", "Out-of-scope disposition requires a reason and native reviewer approval");
-      const a = approvalsById.get(reviewerApprovalId);
+      const a = mapLookup(approvalsById, reviewerApprovalId);
       // An approval is validated only for its id, so each of its fields is read as an own property.
       const approver = own(a, "approver"), resolvedAt = own(a, "resolvedAt"), expiresAt = own(a, "expiresAt");
       if (!a || own(a, "status") !== "GRANTED" || !approver || !isCanonicalTimestamp(resolvedAt)
@@ -276,39 +354,74 @@ export function evaluateControls(input: {
         fail("CONTROL_APPROVAL_NOT_EFFECTIVE", "Reviewer decision scope has missing, invalid or expired validity", 403);
       if (resolutionExpiry > Date.parse(expiresAt as string))
         fail("CONTROL_APPROVAL_BINDING_MISMATCH", "Reviewer decision scope exceeds the approval expiry", 403);
-      usedApprovals.set(a.id, a);
+      if (mapLookup(usedApprovals, a.id) === undefined) {
+        mapStore(usedApprovals, a.id, a);
+        usedApprovalsList[usedApprovalsCount] = a;
+        usedApprovalsCount += 1;
+      }
       const reviewerDecision = {approvalId: a.id, approvalVersion: approvalVersion as number, decisionDigest: hash(a),
         reviewer: frozenCopy(approver as ControlActor, copies),
         authorityPolicy: {id: policy.id, version: policy.version, digest: hash(policy)}, bindingDigest};
-      return {...base, disposition: "not_applicable", reason, checks: [], measure: null, missingEvidence: [],
+      result = {...base, disposition: "not_applicable", reason, checks: [], measure: null, missingEvidence: [],
         applicability: {kind: "outside_scope", reason, reviewerDecision}};
+    } else {
+      if (reviewerApprovalId || applicabilityReason) fail("CONTROL_EXEMPTION_UNSUPPORTED", "Rule applies to this scope; exemption cannot be requested");
+      const checkIds: string[] = [];
+      let checkIdCount = 0;
+      const checkEvidenceKeys = Object.keys(c.checkEvidence);
+      for (let ki = 0; ki < checkEvidenceKeys.length; ki += 1) {
+        const value = own(c.checkEvidence, checkEvidenceKeys[ki] as string);
+        if (typeof value === "string" && value.length > 0) {
+          defineArrayItem(checkIds, checkIdCount, value);
+          checkIdCount += 1;
+        }
+      }
+      if (hasDuplicateStrings(checkIds)) fail("CONTROL_DUPLICATE_EVIDENCE", "A check observation cannot satisfy multiple checks");
+      const checks: ControlResult["checks"] = [];
+      const missingEvidence: string[] = [];
+      let missingCount = 0;
+      let met = 0;
+      for (let ki = 0; ki < rule.requiredChecks.length; ki += 1) {
+        const checkId = rule.requiredChecks[ki] as string;
+        const evidenceId = Object.hasOwn(c.checkEvidence, checkId) ? (c.checkEvidence[checkId] ?? null) : null;
+        const e = evidenceId ? active(evidenceId, c.criterionId) : undefined;
+        const details = e ? own(e.observation, "details") : undefined;
+        const d = isPlainObject(details) ? details : undefined;
+        if (e && (!d || own(d, "controlCheckId") !== checkId || own(d, "systemId") !== c.scope.systemId
+          || own(d, "snapshotDigest") !== c.scope.snapshotDigest || own(d, "rulesetDigest") !== c.ruleset.digest))
+          fail("CONTROL_CHECK_BINDING", "Check evidence does not bind rule/check/system/snapshot");
+        const outcome: "supports" | "contradicts" | "unknown" =
+          e && (e.reliability === "strong" || e.reliability === "authoritative")
+            && (e.outcome === "supports" || e.outcome === "contradicts") ? e.outcome : "unknown";
+        defineArrayItem(checks, ki, {checkId, evidenceId, outcome});
+        if (outcome === "unknown") {
+          defineArrayItem(missingEvidence, missingCount, checkId);
+          missingCount += 1;
+        } else if (outcome === "supports") {
+          met += 1;
+        }
+      }
+      if (missingEvidence.length) {
+        result = {...base, disposition: "unable_to_determine", reason: "Required check evidence is absent or inconclusive", checks, measure: null,
+          missingEvidence, applicability: {kind: "applicable", reason: "Rule applies to evaluated workflow"}};
+      } else {
+        const disposition = met === checks.length ? "met" : met === 0 ? "not_met" : "partially_met";
+        result = {...base, disposition, reason: `${met}/${checks.length} required checks supported by complete known observations`, checks,
+          measure: {met, known: checks.length, required: checks.length}, missingEvidence: [],
+          applicability: {kind: "applicable", reason: "Rule applies to evaluated workflow"}};
+      }
     }
-    if (reviewerApprovalId || applicabilityReason) fail("CONTROL_EXEMPTION_UNSUPPORTED", "Rule applies to this scope; exemption cannot be requested");
-    const checkIds = Object.values(c.checkEvidence).filter(Boolean);
-    if (new Set(checkIds).size !== checkIds.length) fail("CONTROL_DUPLICATE_EVIDENCE", "A check observation cannot satisfy multiple checks");
-    const checks = rule.requiredChecks.map<ControlResult["checks"][number]>(checkId => {
-      const evidenceId = Object.hasOwn(c.checkEvidence, checkId) ? (c.checkEvidence[checkId] ?? null) : null;
-      const e = evidenceId ? active(evidenceId, c.criterionId) : undefined;
-      const details = e ? own(e.observation, "details") : undefined;
-      const d = isPlainObject(details) ? details : undefined;
-      if (e && (!d || own(d, "controlCheckId") !== checkId || own(d, "systemId") !== c.scope.systemId
-        || own(d, "snapshotDigest") !== c.scope.snapshotDigest || own(d, "rulesetDigest") !== c.ruleset.digest))
-        fail("CONTROL_CHECK_BINDING", "Check evidence does not bind rule/check/system/snapshot");
-      const outcome = e && ["strong", "authoritative"].includes(e.reliability)
-        && (e.outcome === "supports" || e.outcome === "contradicts") ? e.outcome : "unknown";
-      return {checkId, evidenceId, outcome};
-    });
-    const missingEvidence = checks.filter(c => c.outcome === "unknown").map(c => c.checkId);
-    if (missingEvidence.length) return {...base, disposition: "unable_to_determine", reason: "Required check evidence is absent or inconclusive", checks, measure: null,
-      missingEvidence, applicability: {kind: "applicable", reason: "Rule applies to evaluated workflow"}};
-    const met = checks.filter(c => c.outcome === "supports").length;
-    const disposition = met === checks.length ? "met" : met === 0 ? "not_met" : "partially_met";
-    return {...base, disposition, reason: `${met}/${checks.length} required checks supported by complete known observations`, checks,
-      measure: {met, known: checks.length, required: checks.length}, missingEvidence: [],
-      applicability: {kind: "applicable", reason: "Rule applies to evaluated workflow"}};
-  });
-  return {results, inputDigest: hash({policy, request, evidence: [...usedEvidence.values()].sort((a,b)=>a.id.localeCompare(b.id)),
-    approvals: [...usedApprovals.values()].sort((a,b)=>a.id.localeCompare(b.id))})};
+    defineArrayItem(results, ci, result);
+  }
+  return {
+    results,
+    inputDigest: hash({
+      policy,
+      request,
+      evidence: sortById(usedEvidenceList, usedEvidenceCount),
+      approvals: sortById(usedApprovalsList, usedApprovalsCount),
+    }),
+  };
 }
 function isValidReviewerDecision(value: unknown): boolean {
   if (!isPlainObject(value)) return false;
@@ -329,7 +442,12 @@ export function assertControlAssessmentIntegrity(record: ControlAssessment): voi
   // Every field is read as an own property (see ownField), and the body is the record's
   // own members other than its digest.
   const digest = own(plain, "digest");
-  const body = Object.fromEntries(Object.keys(plain).filter(key => key !== "digest").map(key => [key, plain[key]]));
+  const body = objectCreate(null) as Record<string, unknown>;
+  const plainKeys = Object.keys(plain);
+  for (let i = 0; i < plainKeys.length; i += 1) {
+    const key = plainKeys[i] as string;
+    if (key !== "digest") body[key] = plain[key];
+  }
   const hash = boundedDigest();
   const version = own(plain, "version"), priorDigest = own(plain, "priorDigest"), requestDigest = own(plain, "requestDigest");
   const request = own(plain, "request"), results = own(plain, "results");
@@ -343,27 +461,33 @@ export function assertControlAssessmentIntegrity(record: ControlAssessment): voi
     || !Array.isArray(results))
     fail("CONTROL_ASSESSMENT_INTEGRITY", "Invalid control assessment record");
   if (hash(body) !== digest || hash(request) !== requestDigest) fail("CONTROL_ASSESSMENT_INTEGRITY", "Assessment digest mismatch");
-  if (results.length !== controls.length || results.some((r: unknown, i) => {
+  if (results.length !== controls.length || arraySome(results, (r: unknown, i) => {
     const requested: unknown = controls[i];
     return !isPlainObject(r) || !isPlainObject(requested) || own(r, "criterionId") !== own(requested, "criterionId");
   }))
     fail("CONTROL_ASSESSMENT_INTEGRITY", "Assessment result/request binding mismatch");
-  for (const r of results as unknown[]) {
+  for (let i = 0; i < results.length; i += 1) {
+    const r: unknown = results[i];
     const disposition = own(r, "disposition"), checks = own(r, "checks"), missingEvidence = own(r, "missingEvidence");
     const applicability = own(r, "applicability");
     if (!isPlainObject(r) || typeof disposition !== "string"
-      || !(CONTROL_DISPOSITIONS as readonly string[]).includes(disposition)
+      || !arrayHas(CONTROL_DISPOSITIONS, disposition)
       || !Array.isArray(checks) || !Array.isArray(missingEvidence)
-      || !missingEvidence.every(isNonBlankText)
+      || !arrayEvery(missingEvidence, isNonBlankText)
       || !isPlainObject(applicability) || !isNonBlankText(own(applicability, "reason")))
       fail("CONTROL_ASSESSMENT_INTEGRITY", "Invalid control assessment result entry");
     const kind = own(applicability, "kind"), reviewerDecision = own(applicability, "reviewerDecision"), measure = own(r, "measure");
-    if (["met", "partially_met", "not_met"].includes(disposition)) {
+    if (disposition === "met" || disposition === "partially_met" || disposition === "not_met") {
       if (kind !== "applicable" || reviewerDecision !== undefined
-        || !checks.every((c: unknown) => isPlainObject(c) && typeof own(c, "outcome") === "string") || !isPlainObject(measure))
+        || !arrayEvery(checks, (c: unknown) => isPlainObject(c) && typeof own(c, "outcome") === "string") || !isPlainObject(measure))
         fail("CONTROL_ASSESSMENT_INTEGRITY", "Known-evidence disposition/measure mismatch");
-      const met = checks.filter((c: unknown) => own(c, "outcome") === "supports").length;
-      const known = checks.filter((c: unknown) => own(c, "outcome") !== "unknown").length;
+      let met = 0;
+      let known = 0;
+      for (let j = 0; j < checks.length; j += 1) {
+        const outcome = own(checks[j], "outcome");
+        if (outcome === "supports") met += 1;
+        if (outcome !== "unknown") known += 1;
+      }
       const expected = met === checks.length ? "met" : met === 0 ? "not_met" : "partially_met";
       if (!checks.length || known !== checks.length || missingEvidence.length || disposition !== expected
         || own(measure, "met") !== met || own(measure, "known") !== known || own(measure, "required") !== checks.length)

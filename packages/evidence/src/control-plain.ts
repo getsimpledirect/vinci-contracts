@@ -34,6 +34,103 @@ const INDEX_KEY = /^(0|[1-9][0-9]*)$/u;
 // JSON.isRawJSON (Node 21 and later) is not in this TypeScript lib. This is the same JSON
 // object, so the walk reads the function from it at every check, never a copy taken at load.
 const json = JSON as typeof JSON & { isRawJSON?: (value: unknown) => boolean };
+// Module-load captures for internal helpers that no test spies on. Reflection methods
+// (Reflect.ownKeys, Object.keys, Object.getOwnPropertyDescriptor, Object.getPrototypeOf)
+// and JSON.stringify / JSON.isRawJSON remain live so the #67/#68 spy tests still observe them.
+const reflectApply = Reflect.apply;
+const objectCreate = Object.create;
+const mapGet = Map.prototype.get;
+const mapSet = Map.prototype.set;
+const regexpTest = RegExp.prototype.test;
+const defineProperty = Object.defineProperty;
+const setHas = Set.prototype.has;
+const setAdd = Set.prototype.add;
+const stringLocaleCompare = String.prototype.localeCompare;
+
+/** Internal helper: defines an indexed array element without invoking Array.prototype setters. */
+export function defineArrayItem(target: unknown[], index: number, value: unknown): void {
+  defineProperty(target, index, { value, writable: true, enumerable: true, configurable: true });
+}
+
+/** Internal helper: checks uniqueness of string entries without calling Array.prototype iterators. */
+export function hasDuplicateStrings(items: readonly string[]): boolean {
+  const seen = new Set<string>();
+  for (let i = 0; i < items.length; i += 1) {
+    const item = items[i] as string;
+    if (reflectApply(setHas, seen, [item])) return true;
+    reflectApply(setAdd, seen, [item]);
+  }
+  return false;
+}
+
+/** Internal helper: checks membership by strict equality without calling Array.prototype.includes. */
+export function arrayHas(items: readonly unknown[], value: unknown): boolean {
+  for (let i = 0; i < items.length; i += 1) {
+    if (items[i] === value) return true;
+  }
+  return false;
+}
+
+/** Internal helper: index-loop replacement for Array.prototype.every. */
+export function arrayEvery<T>(items: readonly T[], predicate: (item: T, index: number) => boolean): boolean {
+  for (let i = 0; i < items.length; i += 1) {
+    if (!predicate(items[i] as T, i)) return false;
+  }
+  return true;
+}
+
+/** Internal helper: index-loop replacement for Array.prototype.some. */
+export function arraySome<T>(items: readonly T[], predicate: (item: T, index: number) => boolean): boolean {
+  for (let i = 0; i < items.length; i += 1) {
+    if (predicate(items[i] as T, i)) return true;
+  }
+  return false;
+}
+
+/** Internal helper: sorts a null-prototype indexed string table in UTF-16 code-unit order. */
+export function sortStrings(items: readonly string[]): string[] {
+  const scratch = objectCreate(null) as Record<number, string>;
+  const length = items.length;
+  for (let i = 0; i < length; i += 1) scratch[i] = items[i] as string;
+  for (let i = 1; i < length; i += 1) {
+    const current = scratch[i] as string;
+    let j = i - 1;
+    while (j >= 0 && (scratch[j] as string) > current) {
+      scratch[j + 1] = scratch[j] as string;
+      j -= 1;
+    }
+    scratch[j + 1] = current;
+  }
+  const out: string[] = [];
+  for (let i = 0; i < length; i += 1) defineArrayItem(out, i, scratch[i]);
+  return out;
+}
+
+/** Internal helper: sorts a null-prototype indexed table of records by `id` via localeCompare. */
+export function sortById<T extends { id: string }>(table: Record<number, T>, length: number): T[] {
+  for (let i = 1; i < length; i += 1) {
+    const current = table[i] as T;
+    let j = i - 1;
+    while (j >= 0 && reflectApply(stringLocaleCompare, (table[j] as T).id, [current.id]) > 0) {
+      table[j + 1] = table[j] as T;
+      j -= 1;
+    }
+    table[j + 1] = current;
+  }
+  const out: T[] = [];
+  for (let i = 0; i < length; i += 1) defineArrayItem(out, i, table[i]);
+  return out;
+}
+
+/** Internal helper: reads an entry from a Map via captured Map.prototype.get. */
+export function mapLookup<K, V>(map: Map<K, V>, key: K): V | undefined {
+  return reflectApply(mapGet, map, [key]) as V | undefined;
+}
+
+/** Internal helper: writes an entry to a Map via captured Map.prototype.set. */
+export function mapStore<K, V>(map: Map<K, V>, key: K, value: V): void {
+  reflectApply(mapSet, map, [key, value]);
+}
 
 /**
  * True only for an inert data tree: strings, finite numbers, booleans, null, arrays
@@ -59,7 +156,12 @@ const json = JSON as typeof JSON & { isRawJSON?: (value: unknown) => boolean };
  */
 export function isPlainDataTree(value: unknown): boolean {
   try {
-    return walk(value, 0, [], new Map(), { values: 0, lower: 0, bytes: 0 }) !== REFUSED;
+    const ancestors = objectCreate(null) as Record<number, object>;
+    const tally = objectCreate(null) as Tally;
+    tally.values = 0;
+    tally.lower = 0;
+    tally.bytes = 0;
+    return walk(value, 0, ancestors, 0, new Map(), tally) !== REFUSED;
   } catch {
     return false;
   }
@@ -99,7 +201,14 @@ function leaf(tally: Tally, lower: number, bytes: number): number {
 // children, LEAF for a non-object), or REFUSED. `proven` maps each object whose whole
 // subtree already passed to its height and totals, so a shared child is checked once
 // and charged at every occurrence.
-function walk(value: unknown, depth: number, ancestors: object[], proven: Map<object, Proven>, tally: Tally): number {
+function walk(
+  value: unknown,
+  depth: number,
+  ancestors: Record<number, object>,
+  ancestorCount: number,
+  proven: Map<object, Proven>,
+  tally: Tally,
+): number {
   if (value === null) return leaf(tally, 1, 4);
   const type = typeof value;
   if (type === "boolean") return leaf(tally, 1, value ? 4 : 5);
@@ -133,11 +242,11 @@ function walk(value: unknown, depth: number, ancestors: object[], proven: Map<ob
   if (typeof json.isRawJSON === "function" && json.isRawJSON(object)) return REFUSED;
   // A repeat on the current path is a cycle, refused at once; the depth cap alone
   // would walk every path of a branching cycle down to MAX_DEPTH.
-  for (let i = 0; i < ancestors.length; i += 1) if (ancestors[i] === object) return REFUSED;
+  for (let i = 0; i < ancestorCount; i += 1) if (ancestors[i] === object) return REFUSED;
   // A repeat off the current path is a shared child already proven plain. Its deepest
   // object must still fit under the cap from here, and its totals are charged again,
   // exactly as a fresh walk would check and charge them.
-  const known = proven.get(object);
+  const known = mapLookup(proven, object);
   if (known !== undefined) {
     if (depth + known.height > MAX_DEPTH) return REFUSED;
     tally.values += known.values;
@@ -158,7 +267,9 @@ function walk(value: unknown, depth: number, ancestors: object[], proven: Map<ob
     if (lengthDescriptor === undefined || typeof lengthDescriptor.value !== "number") return REFUSED;
     length = lengthDescriptor.value;
   }
-  const start: Tally = { values: tally.values, lower: tally.lower, bytes: tally.bytes };
+  const startValues = tally.values;
+  const startLower = tally.lower;
+  const startBytes = tally.bytes;
   const members = keys.length - (array ? 1 : 0);
   // The object itself: brackets and the commas between its members.
   tally.values += 1;
@@ -166,8 +277,10 @@ function walk(value: unknown, depth: number, ancestors: object[], proven: Map<ob
   tally.bytes += 2 + (members > 0 ? members - 1 : 0);
   if (over(tally)) return REFUSED;
   let elements = 0;
-  const children: unknown[] = [];
-  // By index, never by iterator: a patched Array.prototype[Symbol.iterator] cannot skip a key.
+  const children = objectCreate(null) as Record<number, unknown>;
+  let childCount = 0;
+  // By index, never by iterator: a patched Array.prototype[Symbol.iterator] cannot skip a key,
+  // and null-prototype scratch tables ignore Array.prototype index setters.
   for (let i = 0; i < keys.length; i += 1) {
     const key = keys[i];
     if (key === undefined || typeof key === "symbol") return REFUSED;
@@ -181,7 +294,7 @@ function walk(value: unknown, depth: number, ancestors: object[], proven: Map<ob
     if (array) {
       // An element only at a canonical index below the length (so below 2^32 - 1). Any
       // other key, such as "4294967295", is not an element and could hide a hole.
-      if (!INDEX_KEY.test(key) || Number(key) >= length) return REFUSED;
+      if (!reflectApply(regexpTest, INDEX_KEY, [key]) || Number(key) >= length) return REFUSED;
       elements += 1;
     } else {
       // A member's quoted key and colon; an element is written without its index.
@@ -191,24 +304,30 @@ function walk(value: unknown, depth: number, ancestors: object[], proven: Map<ob
     // empty key nothing.
     tally.lower += key.length > 0 ? key.length + 3 : 0;
     if (over(tally)) return REFUSED;
-    children[children.length] = descriptor.value;
+    children[childCount] = descriptor.value;
+    childCount += 1;
   }
   // A real array never holds an index key at or above its length, so exactly
   // `length` distinct index keys means it is dense from 0; fewer means a hole.
   if (array && elements !== length) return REFUSED;
   let tallest = LEAF;
-  ancestors[ancestors.length] = object;
+  ancestors[ancestorCount] = object;
   try {
-    for (let i = 0; i < children.length; i += 1) {
-      const below = walk(children[i], depth + 1, ancestors, proven, tally);
+    for (let i = 0; i < childCount; i += 1) {
+      const below = walk(children[i], depth + 1, ancestors, ancestorCount + 1, proven, tally);
       if (below === REFUSED) return REFUSED;
       if (below > tallest) tallest = below;
     }
   } finally {
-    ancestors.length -= 1;
+    delete ancestors[ancestorCount];
   }
   // Recorded only after the whole subtree passed.
   const height = tallest + 1;
-  proven.set(object, { height, values: tally.values - start.values, lower: tally.lower - start.lower, bytes: tally.bytes - start.bytes });
+  const entry = objectCreate(null) as Proven;
+  entry.height = height;
+  entry.values = tally.values - startValues;
+  entry.lower = tally.lower - startLower;
+  entry.bytes = tally.bytes - startBytes;
+  mapStore(proven, object, entry);
   return height;
 }
