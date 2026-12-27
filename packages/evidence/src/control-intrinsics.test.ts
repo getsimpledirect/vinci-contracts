@@ -16,7 +16,7 @@ import {
   type ControlReassessmentReceipt,
   type ControlRuleset,
 } from "./index.ts";
-import { isPlainDataTree } from "./control-plain.ts";
+import { defineArrayItem, isPlainDataTree } from "./control-plain.ts";
 import { escapedStringBytes } from "./control-canonical-size.ts";
 
 const asOf = "2026-12-03T12:00:00.000Z";
@@ -336,6 +336,72 @@ describe("control guards under patched realm intrinsics (#62)", () => {
 
     expect(setterHits).toBe(0);
     expect(results.plain).toBe(true);
+    expect(results.writer).toEqual({ ok: true, value: undefined });
+    expect(results.evaluation).toEqual(stockEval);
+    expect(results.integrity).toEqual({ ok: true, value: undefined });
+    expect(results.receipt).toEqual({ ok: true, value: undefined });
+  });
+
+  it("vector 4b: ignores Object.prototype.get/set when defineArrayItem defines array elements", () => {
+    const { input, reviewer } = fixture();
+    const assessment = buildAssessment(input);
+    const receipt = buildReceipt();
+    const stockEval = evaluateControls(input);
+    const target: unknown[] = [];
+    let protoHits = 0;
+
+    const origGet = Object.getOwnPropertyDescriptor(Object.prototype, "get");
+    const origSet = Object.getOwnPropertyDescriptor(Object.prototype, "set");
+    const makeDesc = (value: unknown): PropertyDescriptor => {
+      const d = Object.create(null) as PropertyDescriptor;
+      d.value = value;
+      d.configurable = true;
+      d.writable = true;
+      return d;
+    };
+
+    Object.defineProperty(Object.prototype, "get", makeDesc(() => {
+      protoHits += 1;
+      throw new Error("Object.prototype.get invoked");
+    }));
+    Object.defineProperty(Object.prototype, "set", makeDesc(() => {
+      protoHits += 1;
+      throw new Error("Object.prototype.set invoked");
+    }));
+
+    let results: {
+      writer: ReturnType<typeof outcomeOf>;
+      evaluation: ReturnType<typeof evaluateControls>;
+      integrity: ReturnType<typeof outcomeOf>;
+      receipt: ReturnType<typeof outcomeOf>;
+    };
+    try {
+      defineArrayItem(target, 0, "safe");
+      results = {
+        writer: outcomeOf(() => assertControlWriter(input.policy, input.organizationId, reviewer)),
+        evaluation: evaluateControls(input),
+        integrity: outcomeOf(() => assertControlAssessmentIntegrity(assessment)),
+        receipt: outcomeOf(() => assertControlReassessmentReceipt(receipt)),
+      };
+    } finally {
+      if (origGet) {
+        const d = Object.create(null) as PropertyDescriptor;
+        Object.assign(d, origGet);
+        Object.defineProperty(Object.prototype, "get", d);
+      } else {
+        Reflect.deleteProperty(Object.prototype, "get");
+      }
+      if (origSet) {
+        const d = Object.create(null) as PropertyDescriptor;
+        Object.assign(d, origSet);
+        Object.defineProperty(Object.prototype, "set", d);
+      } else {
+        Reflect.deleteProperty(Object.prototype, "set");
+      }
+    }
+
+    expect(protoHits).toBe(0);
+    expect(target).toEqual(["safe"]);
     expect(results.writer).toEqual({ ok: true, value: undefined });
     expect(results.evaluation).toEqual(stockEval);
     expect(results.integrity).toEqual({ ok: true, value: undefined });

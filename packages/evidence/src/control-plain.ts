@@ -47,9 +47,14 @@ const setHas = Set.prototype.has;
 const setAdd = Set.prototype.add;
 const stringLocaleCompare = String.prototype.localeCompare;
 
-/** Internal helper: defines an indexed array element without invoking Array.prototype setters. */
+/** Internal helper: defines an indexed array element without invoking Array.prototype setters or inherited Object.prototype descriptor accessors. */
 export function defineArrayItem(target: unknown[], index: number, value: unknown): void {
-  defineProperty(target, index, { value, writable: true, enumerable: true, configurable: true });
+  const descriptor = objectCreate(null) as PropertyDescriptor;
+  descriptor.value = value;
+  descriptor.writable = true;
+  descriptor.enumerable = true;
+  descriptor.configurable = true;
+  defineProperty(target, index, descriptor);
 }
 
 /** Internal helper: checks uniqueness of string entries without calling Array.prototype iterators. */
