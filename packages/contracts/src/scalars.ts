@@ -10,6 +10,9 @@
  * than no validator, because both callers believe they agree.
  */
 
+const reflectApply = Reflect.apply;
+const stringTrim = String.prototype.trim;
+
 /**
  * ISO-8601 UTC, millisecond precision, and a date that actually exists.
  *
@@ -82,7 +85,7 @@ export function isEnumToken(value: unknown): value is string {
  * they do is a migration rather than an edit.
  */
 export function isNonBlankText(value: unknown): value is string {
-  return typeof value === "string" && value.trim().length > 0;
+  return typeof value === "string" && (reflectApply(stringTrim, value, []) as string).length > 0;
 }
 
 /**

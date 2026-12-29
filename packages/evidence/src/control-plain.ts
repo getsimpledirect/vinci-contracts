@@ -41,7 +41,7 @@ const reflectApply = Reflect.apply;
 const objectCreate = Object.create;
 const mapGet = Map.prototype.get;
 const mapSet = Map.prototype.set;
-const regexpTest = RegExp.prototype.test;
+const regexpExec = RegExp.prototype.exec;
 const defineProperty = Object.defineProperty;
 const setHas = Set.prototype.has;
 const setAdd = Set.prototype.add;
@@ -329,7 +329,7 @@ function walk(
     if (array) {
       // An element only at a canonical index below the length (so below 2^32 - 1). Any
       // other key, such as "4294967295", is not an element and could hide a hole.
-      if (!reflectApply(regexpTest, INDEX_KEY, [key]) || Number(key) >= length) return REFUSED;
+      if (reflectApply(regexpExec, INDEX_KEY, [key]) === null || Number(key) >= length) return REFUSED;
       elements += 1;
     } else {
       // A member's quoted key and colon; an element is written without its index.

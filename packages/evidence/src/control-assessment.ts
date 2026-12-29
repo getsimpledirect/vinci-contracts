@@ -21,6 +21,7 @@ const stringTrim = String.prototype.trim;
 
 // Additive native governance domain. Legacy evidence/verdict vocabularies are unchanged.
 export const CONTROL_DISPOSITIONS = ["met", "partially_met", "not_met", "not_applicable", "unable_to_determine"] as const;
+const CHECK_OUTCOMES = ["supports", "contradicts", "unknown"] as const;
 export type ControlDisposition = typeof CONTROL_DISPOSITIONS[number];
 export type ControlActor = { kind: string; id: string };
 export interface ControlRuleset { id: string; version: number; appliesTo: string[]; requiredChecks: string[] }
@@ -463,7 +464,11 @@ export function assertControlAssessmentIntegrity(record: ControlAssessment): voi
   if (hash(body) !== digest || hash(request) !== requestDigest) fail("CONTROL_ASSESSMENT_INTEGRITY", "Assessment digest mismatch");
   if (results.length !== controls.length || arraySome(results, (r: unknown, i) => {
     const requested: unknown = controls[i];
-    return !isPlainObject(r) || !isPlainObject(requested) || own(r, "criterionId") !== own(requested, "criterionId");
+    if (!isPlainObject(r) || !isPlainObject(requested)) return true;
+    const resultCriterionId = own(r, "criterionId");
+    const requestedCriterionId = own(requested, "criterionId");
+    return !isNonBlankText(resultCriterionId) || !isNonBlankText(requestedCriterionId)
+      || resultCriterionId !== requestedCriterionId;
   }))
     fail("CONTROL_ASSESSMENT_INTEGRITY", "Assessment result/request binding mismatch");
   for (let i = 0; i < results.length; i += 1) {
@@ -479,14 +484,18 @@ export function assertControlAssessmentIntegrity(record: ControlAssessment): voi
     const kind = own(applicability, "kind"), reviewerDecision = own(applicability, "reviewerDecision"), measure = own(r, "measure");
     if (disposition === "met" || disposition === "partially_met" || disposition === "not_met") {
       if (kind !== "applicable" || reviewerDecision !== undefined
-        || !arrayEvery(checks, (c: unknown) => isPlainObject(c) && typeof own(c, "outcome") === "string") || !isPlainObject(measure))
+        || !arrayEvery(checks, (c: unknown) => {
+          if (!isPlainObject(c)) return false;
+          const outcome = own(c, "outcome");
+          return typeof outcome === "string" && arrayHas(CHECK_OUTCOMES, outcome);
+        }) || !isPlainObject(measure))
         fail("CONTROL_ASSESSMENT_INTEGRITY", "Known-evidence disposition/measure mismatch");
       let met = 0;
       let known = 0;
       for (let j = 0; j < checks.length; j += 1) {
         const outcome = own(checks[j], "outcome");
         if (outcome === "supports") met += 1;
-        if (outcome !== "unknown") known += 1;
+        if (outcome === "supports" || outcome === "contradicts") known += 1;
       }
       const expected = met === checks.length ? "met" : met === 0 ? "not_met" : "partially_met";
       if (!checks.length || known !== checks.length || missingEvidence.length || disposition !== expected
