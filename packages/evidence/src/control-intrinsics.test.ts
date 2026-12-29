@@ -295,81 +295,95 @@ describe("control guards under patched realm intrinsics (#62)", () => {
 
     const methodCases: ReadonlyArray<{
       name: "some" | "every" | "includes" | "find" | "filter" | "map" | "sort";
-      descriptor: PropertyDescriptor;
+      impl: (self: unknown[]) => unknown;
       invalid: () => ReturnType<typeof outcomeOf>;
       expectedInvalid: ReturnType<typeof outcomeOf>;
     }> = [
       {
         name: "some",
-        descriptor: { value: () => true, configurable: true, writable: true },
+        impl: () => true,
         invalid: () => outcomeOf(() => assertControlWriter(input.policy, input.organizationId, outsider)),
         expectedInvalid: { ok: false, code: "CONTROL_REVIEWER_UNAUTHORIZED", statusCode: 403 },
       },
       {
         name: "some",
-        descriptor: { value: () => false, configurable: true, writable: true },
+        impl: () => false,
         invalid: () => outcomeOf(() => evaluateControls(supersededInput)),
         expectedInvalid: { ok: false, code: "CONTROL_EVIDENCE_SUPERSEDED", statusCode: 400 },
       },
       {
         name: "every",
-        descriptor: { value: () => true, configurable: true, writable: true },
+        impl: () => true,
         invalid: () => outcomeOf(() => evaluateControls(blankCriterionInput)),
         expectedInvalid: { ok: false, code: "CONTROL_INVALID_INPUT", statusCode: 400 },
       },
       {
         name: "every",
-        descriptor: { value: () => false, configurable: true, writable: true },
+        impl: () => false,
         invalid: () => outcomeOf(() => assertControlWriter(input.policy, input.organizationId, outsider)),
         expectedInvalid: { ok: false, code: "CONTROL_REVIEWER_UNAUTHORIZED", statusCode: 403 },
       },
       {
         name: "includes",
-        descriptor: { value: () => true, configurable: true, writable: true },
+        impl: () => true,
         invalid: () => outcomeOf(() => evaluateControls(missingCriterionInput)),
         expectedInvalid: { ok: false, code: "CONTROL_CRITERION_MISMATCH", statusCode: 400 },
       },
       {
         name: "includes",
-        descriptor: { value: () => false, configurable: true, writable: true },
+        impl: () => false,
         invalid: () => outcomeOf(() => evaluateControls(unsupportedCheckInput)),
         expectedInvalid: { ok: false, code: "CONTROL_UNSUPPORTED_CHECK", statusCode: 400 },
       },
       {
         name: "find",
-        descriptor: { value: () => undefined, configurable: true, writable: true },
+        impl: () => undefined,
         invalid: () => outcomeOf(() => evaluateControls(badRulesetDigestInput)),
         expectedInvalid: { ok: false, code: "CONTROL_RULESET_MISMATCH", statusCode: 400 },
       },
       {
         name: "filter",
-        descriptor: { value: () => [], configurable: true, writable: true },
+        impl: () => [],
         invalid: () => outcomeOf(() => evaluateControls(supersededInput)),
         expectedInvalid: { ok: false, code: "CONTROL_EVIDENCE_SUPERSEDED", statusCode: 400 },
       },
       {
         name: "map",
-        descriptor: { value: () => [], configurable: true, writable: true },
+        impl: () => [],
         invalid: () => outcomeOf(() => evaluateControls(missingCriterionInput)),
         expectedInvalid: { ok: false, code: "CONTROL_CRITERION_MISMATCH", statusCode: 400 },
       },
       {
         name: "sort",
-        descriptor: { value: function (this: unknown[]) { return this; }, configurable: true, writable: true },
+        impl: (self) => self,
         invalid: () => outcomeOf(() => evaluateControls(badRulesetDigestInput)),
         expectedInvalid: { ok: false, code: "CONTROL_RULESET_MISMATCH", statusCode: 400 },
       },
     ];
 
     for (const testCase of methodCases) {
-      const results = withPatchedProperty(Array.prototype, testCase.name, testCase.descriptor, () => ({
-        writer: outcomeOf(() => assertControlWriter(input.policy, input.organizationId, reviewer)),
-        evaluation: evaluateControls(input),
-        integrity: outcomeOf(() => assertControlAssessmentIntegrity(assessment)),
-        receipt: outcomeOf(() => assertControlReassessmentReceipt(receipt)),
-        invalid: testCase.invalid(),
-        canonicalDigest: controlDigest({ z: 1, a: 2 }),
-      }));
+      let methodHits = 0;
+      const results = withPatchedProperty(
+        Array.prototype,
+        testCase.name,
+        {
+          value: function (this: unknown[]) {
+            methodHits += 1;
+            return testCase.impl(this);
+          },
+          configurable: true,
+          writable: true,
+        },
+        () => ({
+          writer: outcomeOf(() => assertControlWriter(input.policy, input.organizationId, reviewer)),
+          evaluation: evaluateControls(input),
+          integrity: outcomeOf(() => assertControlAssessmentIntegrity(assessment)),
+          receipt: outcomeOf(() => assertControlReassessmentReceipt(receipt)),
+          invalid: testCase.invalid(),
+          canonicalDigest: controlDigest({ z: 1, a: 2 }),
+        }),
+      );
+      expect(methodHits, testCase.name).toBe(0);
       expect(results.writer, testCase.name).toEqual({ ok: true, value: undefined });
       expect(results.evaluation, testCase.name).toEqual(stockEval);
       expect(results.integrity, testCase.name).toEqual({ ok: true, value: undefined });
@@ -399,17 +413,20 @@ describe("control guards under patched realm intrinsics (#62)", () => {
     const substitutedBody = { ...withoutRecordedAt, extraKey: "substitute" };
     const missingRecordedAt = { ...substitutedBody, digest: controlDigest(substitutedBody) } as unknown as ControlReassessmentReceipt;
 
+    // Combined regression case: inherited Object.prototype.recordedAt + forced-true Array.prototype.every
+    // bypassed the receipt check on pre-#69 main (bea4a94) when RECEIPT_KEYS used Array.prototype.every.
     const recordedAtResults = withPatchedProperty(
       Object.prototype,
       "recordedAt",
       { value: "2026-12-03T12:00:00.000Z", configurable: true, writable: true },
-      () => ({
-        writer: outcomeOf(() => assertControlWriter(input.policy, input.organizationId, reviewer)),
-        evaluation: evaluateControls(input),
-        integrity: outcomeOf(() => assertControlAssessmentIntegrity(assessment)),
-        receipt: outcomeOf(() => assertControlReassessmentReceipt(receipt)),
-        missing: outcomeOf(() => assertControlReassessmentReceipt(missingRecordedAt)),
-      }),
+      () =>
+        withPatchedProperty(Array.prototype, "every", { value: () => true, configurable: true, writable: true }, () => ({
+          writer: outcomeOf(() => assertControlWriter(input.policy, input.organizationId, reviewer)),
+          evaluation: evaluateControls(input),
+          integrity: outcomeOf(() => assertControlAssessmentIntegrity(assessment)),
+          receipt: outcomeOf(() => assertControlReassessmentReceipt(receipt)),
+          missing: outcomeOf(() => assertControlReassessmentReceipt(missingRecordedAt)),
+        })),
     );
     expect(recordedAtResults.writer).toEqual({ ok: true, value: undefined });
     expect(recordedAtResults.evaluation.results).toHaveLength(5);
@@ -417,6 +434,8 @@ describe("control guards under patched realm intrinsics (#62)", () => {
     expect(recordedAtResults.receipt).toEqual({ ok: true, value: undefined });
     expect(recordedAtResults.missing).toEqual({ ok: false, code: "TRANSITION_RECEIPT_INTEGRITY", statusCode: 400 });
 
+    // Existing-budget (#67) fail-closed coverage: canonicalBudget refuses whenever Object.prototype
+    // or Array.prototype defines toJSON, before JSON.stringify runs.
     // Unpatched digest control: all three digesting guards pass when neither prototype defines toJSON.
     expect(outcomeOf(() => evaluateControls(input)).ok).toBe(true);
     expect(outcomeOf(() => assertControlAssessmentIntegrity(assessment))).toEqual({ ok: true, value: undefined });
@@ -684,6 +703,7 @@ describe("control guards under patched realm intrinsics (#62)", () => {
     const sharedLeaf = { leaf: "shared" };
     const dag = { first: sharedLeaf, second: sharedLeaf };
     const sampleMap = new Map<string, number>();
+    const freshMap = new Map<string, number>();
     const unsortedTable = Object.create(null) as Record<number, { id: string; order: number }>;
     unsortedTable[0] = { id: "c", order: 0 };
     unsortedTable[1] = { id: "a", order: 1 };
@@ -696,6 +716,7 @@ describe("control guards under patched realm intrinsics (#62)", () => {
       key: string;
       impl: () => unknown;
       run: () => void;
+      afterRestore?: () => void;
     }> = [
       {
         label: "Map.prototype.get",
@@ -710,6 +731,9 @@ describe("control guards under patched realm intrinsics (#62)", () => {
           expect(outcomeOf(() => evaluateControls({ ...input, evidence: [...input.evidence, input.evidence[0] as ControlEvidence] })))
             .toEqual({ ok: false, code: "CONTROL_DUPLICATE_EVIDENCE_ID", statusCode: 400 });
         },
+        afterRestore: () => {
+          expect(sampleMap.get("k")).toBe(42);
+        },
       },
       {
         label: "Map.prototype.set",
@@ -717,13 +741,15 @@ describe("control guards under patched realm intrinsics (#62)", () => {
         key: "set",
         impl: () => { throw new Error("Map.prototype.set patched"); },
         run: () => {
-          const fresh = new Map<string, number>();
-          mapStore(fresh, "k", 99);
-          expect(mapLookup(fresh, "k")).toBe(99);
+          mapStore(freshMap, "k", 99);
+          expect(mapLookup(freshMap, "k")).toBe(99);
           expect(isPlainDataTree(dag)).toBe(true);
           expect(evaluateControls(input)).toEqual(stockEval);
           expect(outcomeOf(() => evaluateControls({ ...input, evidence: [...input.evidence, input.evidence[0] as ControlEvidence] })))
             .toEqual({ ok: false, code: "CONTROL_DUPLICATE_EVIDENCE_ID", statusCode: 400 });
+        },
+        afterRestore: () => {
+          expect(freshMap.get("k")).toBe(99);
         },
       },
       {
@@ -783,6 +809,7 @@ describe("control guards under patched realm intrinsics (#62)", () => {
         p.run,
       );
       expect(hits, p.label).toBe(0);
+      p.afterRestore?.();
     }
   });
 
